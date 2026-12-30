@@ -57,6 +57,8 @@ async function startBackstep(
     HOME: home,
     STEP_CODING_AGENT_DIR: join(home, ".stepcode", "agent"),
     BACKSTEP_TEST_MODEL_URL: model.url(),
+    // Prevent fresh test homes from downloading the bundled steppage plugin.
+    STEPCODE_STEPPAGE_INSTALLER_URL: "http://127.0.0.1:9/disabled",
   });
 
   t.after(async () => {
