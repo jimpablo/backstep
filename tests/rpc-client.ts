@@ -2,6 +2,9 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+const DEFAULT_TIMEOUT_MS = 15_000;
+const UI_TIMEOUT_MS = 5_000;
+
 export interface RpcFrame {
   type: string;
   id?: string;
@@ -77,7 +80,7 @@ export class RpcClient {
         this.responses.delete(id);
         const recent = this.frames.slice(-8).map((frame) => JSON.stringify(frame)).join("\n");
         reject(new Error(`Timed out waiting for ${type}. Recent frames:\n${recent}\nStep stderr: ${this.stderr.slice(-2000)}`));
-      }, 15_000);
+      }, DEFAULT_TIMEOUT_MS);
       this.responses.set(id, (frame) => {
         clearTimeout(timer);
         resolve(frame);
@@ -86,8 +89,12 @@ export class RpcClient {
     });
   }
 
-  async waitFor(predicate: (frame: RpcFrame) => boolean, description: string): Promise<RpcFrame> {
-    const deadline = Date.now() + 15_000;
+  async waitFor(
+    predicate: (frame: RpcFrame) => boolean,
+    description: string,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+  ): Promise<RpcFrame> {
+    const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const frame = this.frames.find(predicate);
       if (frame) return frame;
@@ -105,6 +112,7 @@ export class RpcClient {
       (frame) => frame.type === "extension_ui_request" && frame.method === method
         && this.frames.indexOf(frame) > after,
       `${method} dialog`,
+      UI_TIMEOUT_MS,
     );
   }
 

@@ -1,12 +1,21 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { ScriptedModelServer } from "./model-server.js";
 import { RpcClient } from "./rpc-client.js";
 
 const root = resolve(import.meta.dirname, "..");
+
+async function readOptionalFile(path: string): Promise<Buffer | null> {
+  try {
+    return await readFile(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
 
 async function startBackstep(
   t: test.TestContext,
@@ -15,8 +24,12 @@ async function startBackstep(
 ) {
   const directory = await mkdtemp(join(tmpdir(), "backstep-test-"));
   const project = join(directory, "project");
+  const home = join(directory, "home");
   const sessions = join(directory, "sessions");
-  await import("node:fs/promises").then(({ mkdir }) => mkdir(project));
+  await Promise.all([
+    mkdir(project),
+    mkdir(join(home, ".stepcode"), { recursive: true }),
+  ]);
   const model = new ScriptedModelServer();
   await model.start();
   model.enqueue(...replies);
@@ -37,7 +50,11 @@ async function startBackstep(
     "--extension", join(root, "extensions/backstep/index.ts"),
     ...extraExtensions.flatMap((extension) => ["--extension", extension]),
     "--cwd", project,
-  ], { BACKSTEP_TEST_MODEL_URL: model.url() });
+  ], {
+    HOME: home,
+    STEP_CODING_AGENT_DIR: join(home, ".stepcode", "agent"),
+    BACKSTEP_TEST_MODEL_URL: model.url(),
+  });
 
   t.after(async () => {
     await client.close();
@@ -49,8 +66,18 @@ async function startBackstep(
   assert.equal(commands.success, true);
   await client.command("set_auto_compaction", { enabled: false });
   await client.command("set_auto_retry", { enabled: false });
-  return { client, model };
+  return { client, model, home };
 }
+
+test("RPC tests leave the real Step Code config unchanged", async (t) => {
+  const realConfig = join(homedir(), ".stepcode", "config.toml");
+  const before = await readOptionalFile(realConfig);
+  const { client, home } = await startBackstep(t, []);
+  await client.close();
+
+  assert.deepEqual(await readOptionalFile(realConfig), before);
+  assert.notEqual(await readOptionalFile(join(home, ".stepcode", "config.toml")), null);
+});
 
 test("choosing the first Step keeps the user's original request", async (t) => {
   const { client, model } = await startBackstep(t, [

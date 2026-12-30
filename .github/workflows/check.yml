@@ -1,0 +1,37 @@
+name: Checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      # Release 0.3.1 ships the Step 1.1.3 harness used by these tests.
+      - name: Install Step Code release 0.3.1
+        env:
+          STEP_BIN: ${{ runner.temp }}/stepcode/step
+          STEP_CODING_AGENT_DIR: ${{ runner.temp }}/stepcode-agent
+          STEP_NO_MODIFY_PATH: "1"
+        run: |
+          curl -fsSL https://static-openapi.stepfun.com/stepcode/install.sh -o "$RUNNER_TEMP/install-stepcode.sh"
+          echo "2b326da0a5ce9fa0168766304ef6422ff240189dc1709bdf3feeb1e614aee137  $RUNNER_TEMP/install-stepcode.sh" | sha256sum --check
+          bash "$RUNNER_TEMP/install-stepcode.sh" --version 0.3.1 --install-dir "$RUNNER_TEMP/stepcode"
+          "$STEP_BIN" --version
+
+      - run: npm run check
+        env:
+          STEP_BIN: ${{ runner.temp }}/stepcode/step
