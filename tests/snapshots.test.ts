@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -53,6 +53,31 @@ test("a Rewind restores deleted, overwritten and new files, including ignored fi
   assert.equal(await readFile(join(project, "changed.txt"), "utf8"), "before\n");
   assert.equal(await readFile(join(project, "ignored.txt"), "utf8"), "ignored before\n");
   await assert.rejects(readFile(join(project, "created.txt")), { code: "ENOENT" });
+});
+
+test("prototype-named files are restored and new files under them are deleted", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-prototype-names-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  await mkdir(join(project, "constructor"), { recursive: true });
+  await writeFile(join(project, "__proto__"), "proto before\n");
+  await writeFile(join(project, "constructor", "old.txt"), "old before\n");
+  const snapshot = await captureSnapshot(project, join(directory, "snapshots"));
+
+  await rm(join(project, "__proto__"));
+  await rm(join(project, "constructor", "old.txt"));
+  await writeFile(join(project, "constructor", "new.txt"), "new after\n");
+
+  assert.deepEqual(await previewSnapshot(snapshot, project), [
+    { path: "__proto__", kind: "rewind" },
+    { path: "constructor/new.txt", kind: "delete" },
+    { path: "constructor/old.txt", kind: "rewind" },
+  ]);
+  await rewindSnapshot(snapshot, project);
+
+  assert.equal(await readFile(join(project, "__proto__"), "utf8"), "proto before\n");
+  assert.equal(await readFile(join(project, "constructor", "old.txt"), "utf8"), "old before\n");
+  await assert.rejects(readFile(join(project, "constructor", "new.txt")), { code: "ENOENT" });
 });
 
 test("a failed Rewind puts the current project state back", async (t) => {
@@ -347,7 +372,7 @@ test("dependencies, Git data and files over 20 MB are skipped and reported when 
   await writeFile(join(project, "nested", ".git", "HEAD"), "ref: refs/heads/nested\n");
   await writeFile(join(project, "large.bin"), Buffer.alloc(20 * 1024 * 1024 + 1, 1));
   const snapshot = await captureSnapshot(project, snapshots);
-  assert.deepEqual(snapshot.files, {});
+  assert.deepEqual(Object.keys(snapshot.files), []);
   assert.equal(snapshot.skipped["node_modules"].reason, "dependency");
   assert.equal(snapshot.skipped["nested/.git"].reason, "git");
   assert.deepEqual(snapshot.skipped["large.bin"], { reason: "large", size: 20 * 1024 * 1024 + 1, mtimeMs: (await stat(join(project, "large.bin"))).mtimeMs });
@@ -363,7 +388,7 @@ test("dependencies, Git data and files over 20 MB are skipped and reported when 
   assert.ok(changes.some((change) => change.path === "large.bin" && change.reason === "large"));
   assert.ok(changes.some((change) => change.path === "node_modules" && change.reason === "dependency"));
   assert.ok(changes.some((change) => change.path === "nested/.git" && change.reason === "git"));
-  assert.deepEqual(snapshot.files, {});
+  assert.deepEqual(Object.keys(snapshot.files), []);
 
   await rewindSnapshot(snapshot, project);
   assert.equal(await readFile(join(project, ".git", "HEAD"), "utf8"), "ref: refs/heads/other\n");
@@ -525,6 +550,95 @@ test("pruning during a capture keeps the objects being written", async (t) => {
   assert.equal(await readFile(join(project, "file-0.txt"), "utf8"), "content-0\n");
 });
 
+test("concurrent stale-lock recovery cannot unlock an active capture", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-stale-lock-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  await mkdir(project);
+  await mkdir(join(snapshots, ".capture.lock"), { recursive: true });
+  await writeFile(join(snapshots, ".capture.lock", "owner.json"), JSON.stringify({
+    pid: 99_999_999,
+    token: "stale",
+    padding: "x".repeat(32 * 1024 * 1024),
+  }));
+  for (let index = 0; index < 5_000; index++) {
+    await writeFile(join(project, `file-${index}.txt`), `content-${index}\n`);
+  }
+
+  const capturing = captureSnapshot(project, snapshots, "step-one");
+  await Promise.all(Array.from({ length: 16 }, () => pruneSnapshots(snapshots)));
+  const snapshot = await capturing;
+  const objects = join(snapshots, "objects");
+
+  assert.equal((await readdir(objects)).length, 5_000);
+  await writeFile(join(project, "file-0.txt"), "later\n");
+  await rewindSnapshot(snapshot, project);
+  assert.equal(await readFile(join(project, "file-0.txt"), "utf8"), "content-0\n");
+});
+
+test("pruning never hides a live capture owner", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-live-lock-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const snapshots = join(directory, "snapshots");
+  const lockPath = join(snapshots, ".capture.lock");
+  const ownerPath = join(lockPath, "owner.json");
+  await mkdir(lockPath, { recursive: true });
+  const owner = JSON.stringify({
+    pid: process.pid,
+    token: "active",
+    padding: "x".repeat(32 * 1024 * 1024),
+  });
+  await writeFile(ownerPath, owner);
+
+  let pruning = true;
+  const cleanup = pruneSnapshots(snapshots).finally(() => {
+    pruning = false;
+  });
+  let checks = 0;
+  let missingChecks = 0;
+  do {
+    try {
+      await stat(ownerPath);
+      checks++;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      missingChecks++;
+    }
+  } while (pruning);
+  await cleanup;
+
+  assert.ok(checks > 0);
+  assert.equal(missingChecks, 0, "owner.json disappeared while pruning a live lock");
+  assert.equal(await readFile(ownerPath, "utf8"), owner);
+});
+
+test("stale-lock cleanup preserves a replacement live lock", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-replaced-lock-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const snapshots = join(directory, "snapshots");
+  const lockPath = join(snapshots, ".capture.lock");
+  const oldLockPath = join(snapshots, ".capture.lock.old");
+  const ownerPath = join(lockPath, "owner.json");
+  await mkdir(lockPath, { recursive: true });
+  await writeFile(ownerPath, JSON.stringify({
+    pid: 99_999_999,
+    token: "stale",
+    padding: "x".repeat(64 * 1024 * 1024),
+  }));
+
+  const pruning = pruneSnapshots(snapshots);
+  await new Promise((resolve) => setTimeout(resolve, 3));
+  await rename(lockPath, oldLockPath);
+  await mkdir(lockPath);
+  await writeFile(ownerPath, JSON.stringify({ pid: process.pid, token: "live" }));
+  await pruning;
+
+  const owner = JSON.parse(await readFile(ownerPath, "utf8"));
+  assert.equal(owner.pid, process.pid);
+  assert.equal(owner.token, "live");
+});
+
 test("a damaged shared object is never restored over the user's current file", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "backstep-damaged-object-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -559,6 +673,22 @@ test("capturing repairs a damaged shared object before publishing a new record",
   await rewindSnapshot(second, project);
 
   assert.equal(await readFile(join(project, "file.txt"), "utf8"), "correct content\n");
+});
+
+test("a snapshot record with invalid numeric fields is treated as damaged", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-invalid-numbers-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  await mkdir(project);
+  await writeFile(join(project, "file.txt"), "before\n");
+  const snapshot = await captureSnapshot(project, snapshots, "step-one");
+  const manifestPath = join(snapshot.directory, "manifest.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  manifest.files["file.txt"].mode = -1;
+  await writeFile(manifestPath, JSON.stringify(manifest));
+
+  await assert.rejects(loadSnapshot(snapshots, "step-one", project), { code: "BACKSTEP_INVALID_SNAPSHOT" });
 });
 
 test("a damaged snapshot record can be recaptured without following a manifest symlink", async (t) => {

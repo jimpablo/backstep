@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, copyFile, lstat, mkdir, mkdtemp, opendir, readFile, readdir, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, opendir, readFile, readdir, readlink, rename, rm, rmdir, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -103,6 +103,7 @@ function isProcessRunning(pid: number): boolean {
 }
 
 async function removeStaleCaptureLock(lockPath: string): Promise<boolean> {
+  const ownerPath = join(lockPath, "owner.json");
   let stat;
   try {
     stat = await lstat(lockPath);
@@ -110,16 +111,57 @@ async function removeStaleCaptureLock(lockPath: string): Promise<boolean> {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
     throw error;
   }
+  let contents: string | undefined;
+  try {
+    contents = await readFile(ownerPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (contents === undefined) {
+    if (Date.now() - stat.mtimeMs < CAPTURE_LOCK_STALE_MS) return false;
+    try {
+      await rmdir(lockPath);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+      if ((error as NodeJS.ErrnoException).code === "ENOTEMPTY") return false;
+      throw error;
+    }
+  }
+
   let owner: { pid?: unknown } | undefined;
   try {
-    owner = JSON.parse(await readFile(join(lockPath, "owner.json"), "utf8")) as { pid?: unknown };
+    owner = JSON.parse(contents) as { pid?: unknown };
   } catch {
     owner = undefined;
   }
   if (typeof owner?.pid === "number" && isProcessRunning(owner.pid)) return false;
-  if (!owner && Date.now() - stat.mtimeMs < CAPTURE_LOCK_STALE_MS) return false;
-  await rm(lockPath, { recursive: true, force: true });
-  return true;
+
+  const quarantined = join(lockPath, `.owner-${process.pid}-${randomUUID()}.stale`);
+  try {
+    await rename(ownerPath, quarantined);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw error;
+  }
+  try {
+    owner = JSON.parse(await readFile(quarantined, "utf8")) as { pid?: unknown };
+  } catch {
+    owner = undefined;
+  }
+  if (typeof owner?.pid === "number" && isProcessRunning(owner.pid)) {
+    await rename(quarantined, ownerPath);
+    return false;
+  }
+  await rm(quarantined, { force: true });
+  try {
+    await rmdir(lockPath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    if ((error as NodeJS.ErrnoException).code === "ENOTEMPTY") return false;
+    throw error;
+  }
 }
 
 async function tryAcquireCaptureLock(directory: string): Promise<CaptureLock | undefined> {
@@ -134,14 +176,28 @@ async function tryAcquireCaptureLock(directory: string): Promise<CaptureLock | u
           flag: "wx",
         });
       } catch (error) {
-        await rm(lockPath, { recursive: true, force: true });
+        await rm(join(lockPath, "owner.json"), { force: true });
+        await rmdir(lockPath).catch(() => undefined);
         throw error;
       }
       return {
         release: async () => {
+          const ownerPath = join(lockPath, "owner.json");
+          const released = join(lockPath, `.owner-${process.pid}-${randomUUID()}.released`);
           try {
-            const current = JSON.parse(await readFile(join(lockPath, "owner.json"), "utf8")) as { token?: string };
-            if (current.token === token) await rm(lockPath, { recursive: true, force: true });
+            await rename(ownerPath, released);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+            throw error;
+          }
+          try {
+            const current = JSON.parse(await readFile(released, "utf8")) as { token?: string };
+            if (current.token !== token) {
+              await rename(released, ownerPath);
+              return;
+            }
+            await rm(released, { force: true });
+            await rmdir(lockPath);
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
           }
@@ -167,8 +223,8 @@ async function acquireCaptureLock(directory: string): Promise<CaptureLock> {
 }
 
 async function scanProject(root: string): Promise<ScanResult> {
-  const files: Record<string, FileRecord> = {};
-  const skipped: Record<string, SkippedPath> = {};
+  const files: Record<string, FileRecord> = Object.create(null);
+  const skipped: Record<string, SkippedPath> = Object.create(null);
   let fileCount = 0;
   let totalBytes = 0;
 
@@ -255,7 +311,7 @@ function sameFile(left: FileRecord | undefined, right: FileRecord | undefined): 
 function isCoveredBySkippedPath(skipped: Record<string, SkippedPath>, name: string): boolean {
   let current = name;
   while (true) {
-    if (skipped[current]) return true;
+    if (Object.hasOwn(skipped, current)) return true;
     const separator = current.lastIndexOf("/");
     if (separator === -1) return false;
     current = current.slice(0, separator);
@@ -356,7 +412,8 @@ function isSafeRelativePath(name: string): boolean {
 function isFileSnapshot(value: unknown, directory: string, projectRoot: string): value is FileSnapshot {
   if (!isObject(value) || value.version !== 1 || value.directory !== directory
     || value.root !== resolve(projectRoot) || typeof value.id !== "string"
-    || typeof value.createdAt !== "number" || !isObject(value.files) || !isObject(value.skipped)) {
+    || typeof value.createdAt !== "number" || !Number.isFinite(value.createdAt) || value.createdAt < 0
+    || !isObject(value.files) || !isObject(value.skipped)) {
     return false;
   }
   for (const [name, record] of Object.entries(value.files)) {
@@ -365,7 +422,10 @@ function isFileSnapshot(value: unknown, directory: string, projectRoot: string):
       if (typeof record.target !== "string") return false;
     } else if (record.kind === "file") {
       if (typeof record.hash !== "string" || !/^[a-f0-9]{64}$/.test(record.hash)
-        || typeof record.size !== "number" || typeof record.mode !== "number") return false;
+        || typeof record.size !== "number" || !Number.isInteger(record.size)
+        || record.size < 0 || record.size > MAX_FILE_BYTES
+        || typeof record.mode !== "number" || !Number.isInteger(record.mode)
+        || record.mode < 0 || record.mode > 0o777) return false;
     } else {
       return false;
     }
@@ -373,6 +433,10 @@ function isFileSnapshot(value: unknown, directory: string, projectRoot: string):
   for (const [name, skipped] of Object.entries(value.skipped)) {
     if (!isSafeRelativePath(name) || !isObject(skipped)
       || !["git", "dependency", "large", "unreadable"].includes(String(skipped.reason))) return false;
+    if (skipped.size !== undefined && (typeof skipped.size !== "number"
+      || !Number.isFinite(skipped.size) || skipped.size < 0)) return false;
+    if (skipped.mtimeMs !== undefined && (typeof skipped.mtimeMs !== "number"
+      || !Number.isFinite(skipped.mtimeMs) || skipped.mtimeMs < 0)) return false;
   }
   return value.id === basename(directory);
 }
@@ -395,6 +459,8 @@ export async function loadSnapshot(snapshotRoot: string, key: string, projectRoo
   if (!isFileSnapshot(snapshot, directory, projectRoot)) {
     throw new InvalidSnapshotError("manifest.json has an invalid shape or project root");
   }
+  snapshot.files = Object.assign(Object.create(null), snapshot.files);
+  snapshot.skipped = Object.assign(Object.create(null), snapshot.skipped);
   return snapshot;
 }
 
@@ -431,7 +497,7 @@ async function captureSnapshotUnlocked(root: string, snapshotRoot: string, key?:
     root,
     createdAt: Date.now(),
     directory,
-    files: {},
+    files: Object.create(null),
     skipped: snapshot.skipped,
   };
 
