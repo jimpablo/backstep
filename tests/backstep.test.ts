@@ -8,7 +8,11 @@ import { RpcClient } from "./rpc-client.js";
 
 const root = resolve(import.meta.dirname, "..");
 
-async function startBackstep(t: test.TestContext, replies: Parameters<ScriptedModelServer["enqueue"]>) {
+async function startBackstep(
+  t: test.TestContext,
+  replies: Parameters<ScriptedModelServer["enqueue"]>,
+  extraExtensions: string[] = [],
+) {
   const directory = await mkdtemp(join(tmpdir(), "backstep-test-"));
   const project = join(directory, "project");
   const sessions = join(directory, "sessions");
@@ -31,6 +35,7 @@ async function startBackstep(t: test.TestContext, replies: Parameters<ScriptedMo
     "--session-dir", sessions,
     "--extension", join(root, "tests/fixtures/provider.ts"),
     "--extension", join(root, "extensions/backstep/index.ts"),
+    ...extraExtensions.flatMap((extension) => ["--extension", extension]),
     "--cwd", project,
   ], { BACKSTEP_TEST_MODEL_URL: model.url() });
 
@@ -125,6 +130,37 @@ test("Backstep recovers a Stuck Conversation", async (t) => {
   assert.match(recoveredRequest, /Backstep rewound/);
   assert.doesNotMatch(recoveredRequest, /I read the image/);
   assert.doesNotMatch(recoveredRequest, /Continue\./);
+});
+
+test("cancelled tree navigation does not send the Hint or continue", async (t) => {
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf first" } },
+    { type: "text", text: "Original branch finished" },
+    { type: "text", text: "Unexpected continuation" },
+  ], [join(root, "tests/fixtures/cancel-navigation.ts")]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+  const messagesBefore = await client.command("get_messages");
+  const treeBefore = await client.command("get_tree");
+
+  const beforeCommand = client.frames.length - 1;
+  client.send("prompt", { message: "/backstep" });
+  const selection = await client.nextUi("select", beforeCommand);
+  client.respondUi(selection, { value: selection.options![0] });
+  const notice = await client.nextUi("notify", client.frames.indexOf(selection));
+  assert.match(notice.message!, /could not change branches/i);
+  assert.equal(notice.notifyType, "warning");
+  await client.waitFor(
+    (frame) => frame.type === "response" && frame.command === "prompt"
+      && client.frames.indexOf(frame) > client.frames.indexOf(notice),
+    "cancelled navigation command response",
+  );
+
+  const messagesAfter = await client.command("get_messages");
+  const treeAfter = await client.command("get_tree");
+  assert.deepEqual(messagesAfter.data, messagesBefore.data);
+  assert.equal(treeAfter.data!.leafId, treeBefore.data!.leafId);
+  assert.equal(model.requests.length, 2);
 });
 
 test("cancelling the selection changes nothing", async (t) => {

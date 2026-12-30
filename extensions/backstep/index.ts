@@ -1,14 +1,8 @@
-import type {
-  AssistantMessage,
-  ExtensionAPI,
-  SessionEntry,
-  ToolCall,
-} from "@step-harness/coding-agent";
+import type { ExtensionAPI, SessionEntry, ToolCall } from "@step-harness/coding-agent";
 
 const HINT = "Backstep rewound the conversation to just before the Step you chose. Continue from here without repeating the dropped work.";
 
 interface Step {
-  entryId: string;
   parentId: string;
   label: string;
 }
@@ -25,18 +19,15 @@ function toolSummary(toolCall: ToolCall): string {
 }
 
 function collectSteps(entries: SessionEntry[]): Step[] {
-  const branch = new Set(entries.map((entry) => entry.id));
-  const activeEntries = entries.filter((entry) => branch.has(entry.id));
   const steps: Step[] = [];
 
-  for (const entry of activeEntries) {
+  for (const entry of entries) {
     if (entry.type !== "message" || entry.message?.role !== "assistant") continue;
-    const message = entry.message as AssistantMessage;
+    const message = entry.message;
     const toolCalls = message.content.filter((part): part is ToolCall => part.type === "toolCall");
     for (const toolCall of toolCalls) {
       if (!entry.parentId) continue;
       steps.push({
-        entryId: entry.id,
         parentId: entry.parentId,
         label: `Step ${steps.length + 1}: ${toolCall.name} — ${toolSummary(toolCall)}`,
       });
@@ -71,7 +62,11 @@ export default function backstep(pi: ExtensionAPI): void {
 
       const step = steps.find((candidate) => candidate.label === selected);
       if (!step) return;
-      await ctx.navigateTree(step.parentId);
+      const navigation = await ctx.navigateTree(step.parentId);
+      if (navigation.cancelled) {
+        ctx.ui.notify("Backstep could not change branches. Nothing changed.", "warning");
+        return;
+      }
       pi.sendUserMessage(HINT);
     },
   });

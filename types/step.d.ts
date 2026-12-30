@@ -46,7 +46,6 @@ declare module "@step-harness/coding-agent" {
   export interface SessionManager {
     getEntries(): SessionEntry[];
     getBranch(): SessionEntry[];
-    getLeafId(): string | null;
   }
 
   export interface ExtensionUIContext {
@@ -55,15 +54,13 @@ declare module "@step-harness/coding-agent" {
   }
 
   export interface ExtensionContext {
-    cwd: string;
-    hasUI: boolean;
     isIdle(): boolean;
     sessionManager: SessionManager;
     ui: ExtensionUIContext;
   }
 
   export interface ExtensionCommandContext extends ExtensionContext {
-    navigateTree(targetId: string, options?: { summarize?: boolean; label?: string }): Promise<{ cancelled?: boolean }>;
+    navigateTree(targetId: string): Promise<{ cancelled?: boolean }>;
   }
 
   export interface ProviderModel {
@@ -78,6 +75,7 @@ declare module "@step-harness/coding-agent" {
 
   export interface ExtensionAPI {
     sendUserMessage(message: string): void;
+    on(event: "session_before_tree", handler: () => Promise<{ cancel: true }>): void;
     registerCommand(name: string, command: {
       description: string;
       handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> | void;
