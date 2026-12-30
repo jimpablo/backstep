@@ -69,27 +69,21 @@ async function scanProject(root: string): Promise<ScanResult> {
           size: stat.size,
           mtimeMs: stat.mtimeMs,
         };
-        if (inheritedSkip && entry.isDirectory()) await walk(path, inheritedSkip);
+        if (entry.isDirectory()) await walk(path, inheritedSkip);
       } else if (entry.name === ".git") {
         skipped[name] = { reason: "git", size: stat.size, mtimeMs: stat.mtimeMs };
         if (entry.isDirectory()) await walk(path, "git");
       } else if (entry.isSymbolicLink()) {
         files[name] = { kind: "symlink", target: await readlink(path) };
       } else if (entry.isDirectory()) {
-        const reason = entry.name === ".git" ? "git" : DEPENDENCY_DIRECTORIES.has(entry.name) ? "dependency" : undefined;
-        if (reason === "dependency") {
-          skipped[name] = { reason, size: stat.size, mtimeMs: stat.mtimeMs };
-          await walk(path, reason);
-        } else if (reason === "git") {
-          skipped[name] = { reason, size: stat.size, mtimeMs: stat.mtimeMs };
-          await walk(path, reason);
+        if (DEPENDENCY_DIRECTORIES.has(entry.name)) {
+          skipped[name] = { reason: "dependency", size: stat.size, mtimeMs: stat.mtimeMs };
+          await walk(path, "dependency");
         } else {
           await walk(path);
         }
       } else if (entry.isFile()) {
-        if (entry.name === ".git") {
-          skipped[name] = { reason: "git", size: stat.size, mtimeMs: stat.mtimeMs };
-        } else if (stat.size > MAX_FILE_BYTES) {
+        if (stat.size > MAX_FILE_BYTES) {
           skipped[name] = { reason: "large", size: stat.size, mtimeMs: stat.mtimeMs };
         } else {
           const content = await readFile(path);
