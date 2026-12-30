@@ -9,6 +9,7 @@ import {
   captureSnapshot,
   loadSnapshot,
   previewSnapshot,
+  pruneAllSnapshots,
   pruneSnapshots,
   rewindSnapshot,
   snapshotBase,
@@ -39,6 +40,24 @@ test("a Rewind restores deleted, overwritten and new files, including ignored fi
   assert.equal(await readFile(join(project, "changed.txt"), "utf8"), "before\n");
   assert.equal(await readFile(join(project, "ignored.txt"), "utf8"), "ignored before\n");
   await assert.rejects(readFile(join(project, "created.txt")), { code: "ENOENT" });
+});
+
+test("POSIX filenames containing backslashes stay inside the project", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-backslash-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const outside = join(directory, "outside.txt");
+  await mkdir(project);
+  await writeFile(join(project, "..\\outside.txt"), "inside before\n");
+  await writeFile(outside, "outside must stay\n");
+  const snapshot = await captureSnapshot(project, join(directory, "snapshots"));
+  await rm(join(project, "..\\outside.txt"));
+  await writeFile(outside, "outside changed\n");
+
+  await rewindSnapshot(snapshot, project);
+
+  assert.equal(await readFile(join(project, "..\\outside.txt"), "utf8"), "inside before\n");
+  assert.equal(await readFile(outside, "utf8"), "outside changed\n");
 });
 
 test("restoring a file replaced by a symlink never writes outside the project", async (t) => {
@@ -334,4 +353,22 @@ test("an incomplete snapshot directory is removed after seven days", async (t) =
   await pruneSnapshots(snapshots);
 
   await assert.rejects(stat(incomplete), { code: "ENOENT" });
+});
+
+test("all snapshot storage bases are pruned, including the temporary fallback", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-prune-all-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const normal = join(directory, "normal");
+  const fallback = join(directory, "fallback");
+  await mkdir(project);
+  const oldSnapshot = await captureSnapshot(project, fallback);
+  await writeFile(join(oldSnapshot.directory, "manifest.json"), JSON.stringify({
+    ...oldSnapshot,
+    createdAt: oldSnapshot.createdAt - 8 * 24 * 60 * 60 * 1000,
+  }));
+
+  await pruneAllSnapshots([normal, fallback]);
+
+  await assert.rejects(stat(oldSnapshot.directory), { code: "ENOENT" });
 });

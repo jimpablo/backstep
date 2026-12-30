@@ -3,7 +3,7 @@ import {
   captureSnapshot,
   loadSnapshot,
   previewSnapshot,
-  pruneSnapshots,
+  pruneAllSnapshots,
   rewindSnapshot,
   snapshotBase,
   snapshotRoot,
@@ -99,7 +99,7 @@ export default function backstep(pi: ExtensionAPI): void {
   pi.on("session_start", async (_event, ctx) => {
     snapshots.clear();
     try {
-      await pruneSnapshots(snapshotBase(ctx.cwd));
+      await pruneAllSnapshots();
     } catch (error) {
       ctx.ui.notify(`Backstep could not remove expired file snapshots: ${String(error)}`, "warning");
     }
@@ -127,7 +127,7 @@ export default function backstep(pi: ExtensionAPI): void {
         return;
       }
       try {
-        await pruneSnapshots(snapshotBase(ctx.cwd));
+        await pruneAllSnapshots();
       } catch (error) {
         ctx.ui.notify(`Backstep could not remove expired file snapshots: ${String(error)}`, "warning");
       }

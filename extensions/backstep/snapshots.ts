@@ -61,7 +61,7 @@ async function scanProject(root: string): Promise<ScanResult> {
     const entries = await readdir(directory, { withFileTypes: true });
     for (const entry of entries) {
       const path = join(directory, entry.name);
-      const name = relative(root, path).split(/[\\/]/).join("/");
+      const name = relative(root, path).split(sep).join("/");
       const stat = await lstat(path);
       if (inheritedSkip) {
         skipped[name] = {
@@ -117,15 +117,22 @@ function containsPath(root: string, candidate: string): boolean {
   return path === "" || (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path));
 }
 
-export function snapshotBase(projectRoot: string): string {
-  const root = resolve(projectRoot);
-  const candidates = [
+function snapshotBases(): string[] {
+  return [
     join(homedir(), ".local", "share", "backstep", "snapshots"),
     join(tmpdir(), `backstep-${process.getuid?.() ?? "user"}`, "snapshots"),
   ];
-  const base = candidates.find((candidate) => !containsPath(root, candidate));
+}
+
+export function snapshotBase(projectRoot: string): string {
+  const root = resolve(projectRoot);
+  const base = snapshotBases().find((candidate) => !containsPath(root, candidate));
   if (!base) throw new Error("Backstep could not find a snapshot location outside the project");
   return base;
+}
+
+export async function pruneAllSnapshots(bases = snapshotBases(), now = Date.now()): Promise<void> {
+  for (const base of new Set(bases)) await pruneSnapshots(base, now);
 }
 
 export function snapshotRoot(projectRoot: string, sessionId: string): string {
