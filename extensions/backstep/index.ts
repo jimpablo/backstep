@@ -1,13 +1,12 @@
 import type { ExtensionAPI, SessionEntry, ToolCall } from "@step-harness/coding-agent";
-import { createHash } from "node:crypto";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import {
   captureSnapshot,
   loadSnapshot,
   previewSnapshot,
   pruneSnapshots,
-  restoreSnapshot,
+  rewindSnapshot,
+  snapshotBase,
+  snapshotRoot,
   type FileChange,
   type FileSnapshot,
   type SkipReason,
@@ -22,11 +21,6 @@ interface Step {
   snapshot?: FileSnapshot;
 }
 
-function snapshotRoot(cwd: string, sessionId: string): string {
-  const project = createHash("sha256").update(cwd).digest("hex").slice(0, 24);
-  return join(homedir(), ".local", "share", "backstep", "snapshots", project, sessionId);
-}
-
 function assistantParent(entries: SessionEntry[]): string | undefined {
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index];
@@ -35,21 +29,20 @@ function assistantParent(entries: SessionEntry[]): string | undefined {
   return undefined;
 }
 
-function commandTool(toolName: string): boolean {
+function isCommandTool(toolName: string): boolean {
   return toolName === "bash" || toolName === "powershell";
 }
 
 function describeChange(change: FileChange): string {
   if (change.kind === "skipped") return `Skipped (not restored): ${change.path} (${change.reason})`;
-  return `${change.kind === "delete" ? "Delete" : "Restore"}: ${change.path}`;
+  return `${change.kind === "delete" ? "Delete" : "Rewind"}: ${change.path}`;
 }
 
-function previewMessage(changes: FileChange[], step: Step): string {
+function previewMessage(changes: FileChange[], commandsDropped: boolean): string {
   const lines = changes.length > 0
-    ? changes.slice(0, 50).map(describeChange)
+    ? changes.map(describeChange)
     : ["No project files would change."];
-  if (changes.length > 50) lines.push(`... and ${changes.length - 50} more files.`);
-  if (step.command) {
+  if (commandsDropped) {
     lines.push("", "Warning: effects outside the project stay when the dropped Steps ran commands.");
   }
   return lines.join("\n");
@@ -59,7 +52,6 @@ const SKIP_LABELS: Record<SkipReason, string> = {
   git: "Git's own data",
   dependency: "dependency folder",
   large: "single file over 20 MB",
-  symlink: "symbolic link",
 };
 
 function skippedNotice(changes: FileChange[]): string | undefined {
@@ -93,7 +85,7 @@ function collectSteps(entries: SessionEntry[]): Step[] {
       steps.push({
         parentId: entry.parentId,
         label: `Step ${steps.length + 1}: ${toolCall.name} — ${toolSummary(toolCall)}`,
-        command: commandTool(toolCall.name),
+        command: isCommandTool(toolCall.name),
       });
     }
   }
@@ -107,13 +99,13 @@ export default function backstep(pi: ExtensionAPI): void {
   pi.on("session_start", async (_event, ctx) => {
     snapshots.clear();
     try {
-      await pruneSnapshots(join(homedir(), ".local", "share", "backstep", "snapshots"));
+      await pruneSnapshots(snapshotBase(ctx.cwd));
     } catch (error) {
       ctx.ui.notify(`Backstep could not remove expired file snapshots: ${String(error)}`, "warning");
     }
   });
 
-  pi.on("tool_call", async (event, ctx) => {
+  pi.on("tool_call", async (_event, ctx) => {
     const parentId = assistantParent(ctx.sessionManager.getBranch());
     if (!parentId || snapshots.has(parentId)) return;
     try {
@@ -133,6 +125,11 @@ export default function backstep(pi: ExtensionAPI): void {
       if (!ctx.isIdle()) {
         ctx.ui.notify("Backstep cannot run while the agent is working. Nothing changed.", "warning");
         return;
+      }
+      try {
+        await pruneSnapshots(snapshotBase(ctx.cwd));
+      } catch (error) {
+        ctx.ui.notify(`Backstep could not remove expired file snapshots: ${String(error)}`, "warning");
       }
 
       const allEntries = ctx.sessionManager.getEntries();
@@ -168,9 +165,10 @@ export default function backstep(pi: ExtensionAPI): void {
       const step = available.find((candidate) => candidate.label === selected);
       if (!step?.snapshot) return;
       const changes = await previewSnapshot(step.snapshot, ctx.cwd);
+      const commandsDropped = steps.slice(steps.indexOf(step)).some((candidate) => candidate.command);
       const confirmed = await ctx.ui.confirm(
         "Rewind conversation and files?",
-        previewMessage(changes, step),
+        previewMessage(changes, commandsDropped),
       );
       if (!confirmed) {
         ctx.ui.notify("Backstep cancelled. Nothing changed.", "info");
@@ -184,10 +182,10 @@ export default function backstep(pi: ExtensionAPI): void {
         return;
       }
       try {
-        await restoreSnapshot(step.snapshot, ctx.cwd);
+        await rewindSnapshot(step.snapshot, ctx.cwd);
       } catch (error) {
         if (previousLeaf) await ctx.navigateTree(previousLeaf);
-        ctx.ui.notify(`Backstep could not restore project files: ${String(error)}`, "error");
+        ctx.ui.notify(`Backstep could not rewind project files: ${String(error)}`, "error");
         return;
       }
       const notice = skippedNotice(changes);

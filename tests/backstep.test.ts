@@ -339,6 +339,27 @@ test("a Step without a snapshot cannot be chosen", async (t) => {
   client.respondUi(selection, { cancelled: true });
 });
 
+test("the confirmation warns about outside effects from any dropped command Step", async (t) => {
+  const { client } = await startBackstep(t, [
+    { type: "tool", name: "read", arguments: { path: "file.txt" } },
+    { type: "tool", name: "bash", arguments: { command: "printf outside" } },
+    { type: "text", text: "Original branch finished" },
+  ], [], async (project) => {
+    await writeFile(join(project, "file.txt"), "contents\n");
+  });
+  await client.command("prompt", { message: "Inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = client.frames.length - 1;
+  client.send("prompt", { message: "/backstep" });
+  const selection = await client.nextUi("select", beforeCommand);
+  assert.match(selection.options![0], /Step 1.*read/);
+  client.respondUi(selection, { value: selection.options![0] });
+  const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
+  assert.match(confirmation.message!, /effects outside the project stay/i);
+  client.respondUi(confirmation, { confirmed: false });
+});
+
 test("a chosen Step rewinds the next request and keeps the dropped work as a branch", async (t) => {
   const { client, model } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf first" } },
