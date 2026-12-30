@@ -92,6 +92,11 @@ function toolSummary(toolCall: ToolCall): string {
   return summary.length > 70 ? `${summary.slice(0, 67)}...` : summary;
 }
 
+function snapshotLimitMessage(error: SnapshotLimitError): string {
+  const limit = error.limit === "files" ? "20,000-file" : "1 GB";
+  return `Backstep snapshot limit: the project exceeds the ${limit} limit. File snapshots are unavailable until the project is smaller.`;
+}
+
 function collectSteps(entries: SessionEntry[]): Step[] {
   const steps: Step[] = [];
 
@@ -114,12 +119,12 @@ function collectSteps(entries: SessionEntry[]): Step[] {
 
 export default function backstep(pi: ExtensionAPI): void {
   const snapshots = new Map<string, FileSnapshot>();
-  const unavailableSnapshots = new Set<string>();
+  const unavailableSnapshotParents = new Set<string>();
   let limitNoticeShown = false;
 
   pi.on("session_start", async (_event, ctx) => {
     snapshots.clear();
-    unavailableSnapshots.clear();
+    unavailableSnapshotParents.clear();
     limitNoticeShown = false;
     try {
       await pruneAllSnapshots();
@@ -130,7 +135,7 @@ export default function backstep(pi: ExtensionAPI): void {
 
   pi.on("tool_call", async (_event, ctx) => {
     const parentId = assistantParent(ctx.sessionManager.getBranch());
-    if (!parentId || snapshots.has(parentId) || unavailableSnapshots.has(parentId)) return;
+    if (!parentId || snapshots.has(parentId) || unavailableSnapshotParents.has(parentId)) return;
     try {
       snapshots.set(parentId, await captureSnapshot(
         ctx.cwd,
@@ -138,14 +143,10 @@ export default function backstep(pi: ExtensionAPI): void {
         parentId,
       ));
     } catch (error) {
-      unavailableSnapshots.add(parentId);
+      unavailableSnapshotParents.add(parentId);
       if (error instanceof SnapshotLimitError && !limitNoticeShown) {
         limitNoticeShown = true;
-        const limit = error.limit === "files" ? "20,000-file" : "1 GB";
-        ctx.ui.notify(
-          `Backstep snapshot limit: the project exceeds the ${limit} limit. File snapshots are unavailable for this Step.`,
-          "warning",
-        );
+        ctx.ui.notify(snapshotLimitMessage(error), "warning");
       } else if (!(error instanceof SnapshotLimitError)) {
         ctx.ui.notify(`Backstep could not snapshot project files: ${String(error)}`, "warning");
       }
@@ -205,6 +206,13 @@ export default function backstep(pi: ExtensionAPI): void {
           ctx.ui.notify(error.message, "warning");
           return;
         }
+        if (error instanceof SnapshotLimitError) {
+          if (!limitNoticeShown) {
+            limitNoticeShown = true;
+            ctx.ui.notify(snapshotLimitMessage(error), "warning");
+          }
+          return;
+        }
         throw error;
       }
       const commandsDropped = steps.slice(steps.indexOf(step)).some((candidate) => candidate.command);
@@ -226,7 +234,23 @@ export default function backstep(pi: ExtensionAPI): void {
       try {
         await rewindSnapshot(step.snapshot, ctx.cwd);
       } catch (error) {
-        if (previousLeaf) await ctx.navigateTree(previousLeaf);
+        if (previousLeaf) {
+          const restoration = await ctx.navigateTree(previousLeaf);
+          if (restoration.cancelled) {
+            ctx.ui.notify(
+              `Backstep could not rewind project files: ${String(error)}. The conversation could not be restored.`,
+              "error",
+            );
+            return;
+          }
+        }
+        if (error instanceof SnapshotLimitError) {
+          if (!limitNoticeShown) {
+            limitNoticeShown = true;
+            ctx.ui.notify(snapshotLimitMessage(error), "warning");
+          }
+          return;
+        }
         ctx.ui.notify(`Backstep could not rewind project files: ${String(error)}`, "error");
         return;
       }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -202,6 +202,38 @@ test("cancelled tree navigation does not send the Hint or continue", async (t) =
   assert.equal(model.requests.length, 2);
 });
 
+test("a cancelled conversation restoration is reported after a file failure", async (t) => {
+  const { client, home, project } = await startBackstep(t, [
+    { type: "tool", name: "run_command", arguments: { command: "printf after > file.txt" } },
+    { type: "text", text: "Original branch finished" },
+  ], [join(root, "tests/fixtures/cancel-second-navigation.ts")], async (directory) => {
+    await writeFile(join(directory, "file.txt"), "before\n");
+  });
+  await client.command("prompt", { message: "Change the file." });
+  await client.settledAfter(-1);
+  const projects = join(home, ".local", "share", "backstep", "snapshots");
+  const projectSnapshots = join(projects, (await readdir(projects))[0]);
+  const sessionSnapshots = join(projectSnapshots, (await readdir(projectSnapshots))[0]);
+  const [step] = await readdir(sessionSnapshots);
+  const objects = join(sessionSnapshots, step, "..", "objects");
+  const [object] = await readdir(objects);
+  await writeFile(join(objects, object), "partial");
+  const treeBefore = await client.command("get_tree");
+
+  const beforeCommand = client.frames.length - 1;
+  client.send("prompt", { message: "/backstep" });
+  const selection = await client.nextUi("select", beforeCommand);
+  client.respondUi(selection, { value: selection.options![0] });
+  await confirmSelection(client, selection);
+  const notice = await client.nextUi("notify", client.frames.indexOf(selection));
+
+  assert.match(notice.message!, /conversation could not be restored/i);
+  assert.equal(notice.notifyType, "error");
+  assert.equal(await readFile(join(project, "file.txt"), "utf8"), "after");
+  const treeAfter = await client.command("get_tree");
+  assert.notEqual(treeAfter.data!.leafId, treeBefore.data!.leafId);
+});
+
 test("cancelling the selection changes nothing", async (t) => {
   const { client, model } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf first" } },
@@ -399,6 +431,36 @@ test("a snapshot limit is reported once per session and creates no Step snapshot
   assert.deepEqual(await readdir(sessionSnapshots), []);
 });
 
+test("a project that grows past the scan limit gets a notice instead of an extension error", async (t) => {
+  const { client, project } = await startBackstep(t, [
+    { type: "tool", name: "run_command", arguments: { command: "printf first" } },
+    { type: "text", text: "Original branch finished" },
+  ]);
+  await client.command("prompt", { message: "Inspect the project." });
+  await client.settledAfter(-1);
+  for (let index = 0; index < 52; index++) {
+    const path = join(project, `large-${index}.bin`);
+    await writeFile(path, "");
+    await truncate(path, 20 * 1024 * 1024);
+  }
+
+  const beforeCommand = client.frames.length - 1;
+  client.send("prompt", { message: "/backstep" });
+  const selection = await client.nextUi("select", beforeCommand);
+  client.respondUi(selection, { value: selection.options![0] });
+  const notice = await client.nextUi("notify", client.frames.indexOf(selection));
+
+  assert.match(notice.message!, /snapshot limit/i);
+  assert.equal(notice.notifyType, "warning");
+  assert.equal(client.frames.some((frame) => frame.type === "extension_error"), false);
+  assert.equal(client.frames.some((frame) => frame.type === "extension_ui_request" && frame.method === "confirm"), false);
+  await client.waitFor(
+    (frame) => frame.type === "response" && frame.command === "prompt"
+      && client.frames.indexOf(frame) > client.frames.indexOf(notice),
+    "snapshot limit command response",
+  );
+});
+
 test("a Step without a snapshot cannot be chosen", async (t) => {
   const { client, home } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf first" } },
@@ -456,47 +518,28 @@ test("a damaged snapshot record does not hide the other Steps", async (t) => {
   client.respondUi(selection, { cancelled: true });
 });
 
-test("the confirmation warns about outside effects from any dropped command Step", async (t) => {
-  const { client } = await startBackstep(t, [
-    { type: "tool", name: "read", arguments: { path: "file.txt" } },
-    { type: "tool", name: "bash", arguments: { command: "printf outside" } },
-    { type: "text", text: "Original branch finished" },
-  ], [], async (project) => {
-    await writeFile(join(project, "file.txt"), "contents\n");
+for (const toolName of ["bash", "run_command"]) {
+  test(`the confirmation warns about outside effects from ${toolName}`, async (t) => {
+    const { client } = await startBackstep(t, [
+      { type: "tool", name: "read", arguments: { path: "file.txt" } },
+      { type: "tool", name: toolName, arguments: { command: "printf outside" } },
+      { type: "text", text: "Original branch finished" },
+    ], [], async (project) => {
+      await writeFile(join(project, "file.txt"), "contents\n");
+    });
+    await client.command("prompt", { message: "Inspect the project." });
+    await client.settledAfter(-1);
+
+    const beforeCommand = client.frames.length - 1;
+    client.send("prompt", { message: "/backstep" });
+    const selection = await client.nextUi("select", beforeCommand);
+    assert.match(selection.options![0], /Step 1.*read/);
+    client.respondUi(selection, { value: selection.options![0] });
+    const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
+    assert.match(confirmation.message!, /effects outside the project stay/i);
+    client.respondUi(confirmation, { confirmed: false });
   });
-  await client.command("prompt", { message: "Inspect the project." });
-  await client.settledAfter(-1);
-
-  const beforeCommand = client.frames.length - 1;
-  client.send("prompt", { message: "/backstep" });
-  const selection = await client.nextUi("select", beforeCommand);
-  assert.match(selection.options![0], /Step 1.*read/);
-  client.respondUi(selection, { value: selection.options![0] });
-  const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
-  assert.match(confirmation.message!, /effects outside the project stay/i);
-  client.respondUi(confirmation, { confirmed: false });
-});
-
-test("the confirmation warns about outside effects from the real run_command tool", async (t) => {
-  const { client } = await startBackstep(t, [
-    { type: "tool", name: "read", arguments: { path: "file.txt" } },
-    { type: "tool", name: "run_command", arguments: { command: "printf outside" } },
-    { type: "text", text: "Original branch finished" },
-  ], [], async (project) => {
-    await writeFile(join(project, "file.txt"), "contents\n");
-  });
-  await client.command("prompt", { message: "Inspect the project." });
-  await client.settledAfter(-1);
-
-  const beforeCommand = client.frames.length - 1;
-  client.send("prompt", { message: "/backstep" });
-  const selection = await client.nextUi("select", beforeCommand);
-  assert.match(selection.options![0], /Step 1.*read/);
-  client.respondUi(selection, { value: selection.options![0] });
-  const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
-  assert.match(confirmation.message!, /effects outside the project stay/i);
-  client.respondUi(confirmation, { confirmed: false });
-});
+}
 
 test("a chosen Step rewinds the next request and keeps the dropped work as a branch", async (t) => {
   const { client, model } = await startBackstep(t, [

@@ -79,7 +79,7 @@ declare module "@step-harness/coding-agent" {
 
   export interface ExtensionAPI {
     sendUserMessage(message: string): void;
-    on(event: "session_before_tree", handler: () => Promise<{ cancel: true }>): void;
+    on(event: "session_before_tree", handler: () => Promise<{ cancel?: boolean } | void>): void;
     on(event: "session_start", handler: (event: unknown, ctx: ExtensionContext) => void | Promise<void>): void;
     on(event: "tool_call", handler: (event: unknown, ctx: ExtensionContext) => void | Promise<void>): void;
     registerCommand(name: string, command: {

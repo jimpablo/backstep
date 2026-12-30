@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
 import { chmod, copyFile, lstat, mkdir, mkdtemp, opendir, readFile, readdir, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -99,8 +98,13 @@ async function scanProject(root: string): Promise<ScanResult> {
     totalBytes += size;
   }
 
-  function isUnreadable(error: unknown): boolean {
+  function isUnavailablePathError(error: unknown): boolean {
     return ["EACCES", "EPERM", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "");
+  }
+
+  function skipUnavailablePath(name: string, error: unknown): void {
+    if (!isUnavailablePathError(error)) throw error;
+    skipped[name] = { reason: "unreadable" };
   }
 
   async function walk(directory: string): Promise<void> {
@@ -112,8 +116,7 @@ async function scanProject(root: string): Promise<ScanResult> {
       try {
         stat = await lstat(path);
       } catch (error) {
-        if (!isUnreadable(error)) throw error;
-        skipped[name] = { reason: "unreadable" };
+        skipUnavailablePath(name, error);
         continue;
       }
       if (entry.name === ".git") {
@@ -124,8 +127,7 @@ async function scanProject(root: string): Promise<ScanResult> {
           files[name] = { kind: "symlink", target: await readlink(path) };
           countFile(0);
         } catch (error) {
-          if (!isUnreadable(error)) throw error;
-          skipped[name] = { reason: "unreadable" };
+          skipUnavailablePath(name, error);
         }
       } else if (entry.isDirectory()) {
         if (DEPENDENCY_DIRECTORIES.has(entry.name)) {
@@ -134,8 +136,7 @@ async function scanProject(root: string): Promise<ScanResult> {
           try {
             await walk(path);
           } catch (error) {
-            if (!isUnreadable(error)) throw error;
-            skipped[name] = { reason: "unreadable" };
+            skipUnavailablePath(name, error);
           }
         }
       } else if (entry.isFile()) {
@@ -153,8 +154,7 @@ async function scanProject(root: string): Promise<ScanResult> {
             };
             countFile(stat.size);
           } catch (error) {
-            if (!isUnreadable(error)) throw error;
-            skipped[name] = { reason: "unreadable" };
+            skipUnavailablePath(name, error);
           }
         }
       }
@@ -176,17 +176,49 @@ function storedObject(snapshot: FileSnapshot, record: RegularFileRecord): string
   return join(dirname(snapshot.directory), "objects", record.hash);
 }
 
+async function hashFile(path: string): Promise<string> {
+  return createHash("sha256").update(await readFile(path)).digest("hex");
+}
+
+async function storeObject(source: string, object: string, expectedHash: string): Promise<void> {
+  await mkdir(dirname(object), { recursive: true, mode: 0o700 });
+  try {
+    if (await hashFile(object) === expectedHash) return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const temporary = join(dirname(object), `.object-${process.pid}-${randomUUID()}.tmp`);
+  try {
+    await copyFile(source, temporary);
+    await chmod(temporary, 0o600);
+    if (await hashFile(temporary) !== expectedHash) {
+      throw new InvalidSnapshotError("file content changed while it was being stored");
+    }
+    await rename(temporary, object);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
 async function copyStoredFile(
   snapshot: FileSnapshot,
   name: string,
   record: RegularFileRecord,
   destination: string,
 ): Promise<void> {
+  const object = storedObject(snapshot, record);
   try {
-    await copyFile(storedObject(snapshot, record), destination);
+    if (await hashFile(object) !== record.hash) {
+      throw new InvalidSnapshotError(`shared object for ${name} failed its hash check`);
+    }
+    await copyFile(object, destination);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    await copyFile(join(snapshot.directory, "files", name), destination);
+    const legacy = join(snapshot.directory, "files", name);
+    if (await hashFile(legacy) !== record.hash) {
+      throw new InvalidSnapshotError(`stored file for ${name} failed its hash check`);
+    }
+    await copyFile(legacy, destination);
   }
 }
 
@@ -310,13 +342,12 @@ export async function captureSnapshot(projectRoot: string, snapshotRoot: string,
     if (record.kind === "symlink") {
       await symlink(record.target, stored);
     } else {
-      const object = join(snapshotRoot, "objects", record.hash);
-      await mkdir(dirname(object), { recursive: true, mode: 0o700 });
       try {
-        await copyFile(join(root, name), object, constants.COPYFILE_EXCL);
-        await chmod(object, 0o600);
+        await storeObject(join(root, name), join(snapshotRoot, "objects", record.hash), record.hash);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        if (!["EACCES", "EPERM", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+        snapshot.skipped[name] = { reason: "unreadable" };
+        continue;
       }
     }
     result.files[name] = record;
@@ -340,7 +371,11 @@ export async function captureSnapshot(projectRoot: string, snapshotRoot: string,
 function planChanges(snapshot: FileSnapshot, current: ScanResult): FileChange[] {
   const changes: FileChange[] = [];
   for (const [name, record] of Object.entries(snapshot.files)) {
-    if (!sameFile(current.files[name], record)) changes.push({ path: name, kind: "rewind" });
+    if (current.skipped[name]?.reason === "unreadable") {
+      changes.push({ path: name, kind: "skipped", reason: "unreadable" });
+    } else if (!sameFile(current.files[name], record)) {
+      changes.push({ path: name, kind: "rewind" });
+    }
   }
   for (const name of Object.keys(current.files)) {
     if (!snapshot.files[name] && !snapshot.skipped[name]) changes.push({ path: name, kind: "delete" });
@@ -358,7 +393,7 @@ function planChanges(snapshot: FileSnapshot, current: ScanResult): FileChange[] 
     for (const [skippedPath, skipped] of Object.entries(current.skipped)) {
       const samePath = change.path === skippedPath;
       const nested = change.path.startsWith(`${skippedPath}/`) || skippedPath.startsWith(`${change.path}/`);
-      if ((samePath && skipped.reason !== "large") || nested) {
+      if (samePath || nested) {
         throw new SkippedPathConflictError(change.path, skippedPath, skipped.reason);
       }
     }
@@ -489,26 +524,26 @@ async function applySnapshot(snapshot: FileSnapshot, changes: FileChange[]): Pro
 
 export async function rewindSnapshot(snapshot: FileSnapshot, projectRoot: string): Promise<FileChange[]> {
   if (resolve(projectRoot) !== snapshot.root) throw new Error("Snapshot belongs to a different project");
-  const rollbackRoot = await mkdtemp(join(tmpdir(), "backstep-rewind-"));
+  const recoveryRoot = await mkdtemp(join(tmpdir(), "backstep-rewind-"));
   try {
-    const rollback = await captureSnapshot(snapshot.root, rollbackRoot);
+    const recovery = await captureSnapshot(snapshot.root, recoveryRoot);
     const current = await scanProject(snapshot.root);
     const changes = planChanges(snapshot, current);
     try {
       await applySnapshot(snapshot, changes);
     } catch (error) {
       try {
-        await applySnapshot(rollback, planChanges(rollback, await scanProject(snapshot.root)));
-      } catch (rollbackError) {
+        await applySnapshot(recovery, planChanges(recovery, await scanProject(snapshot.root)));
+      } catch (recoveryError) {
         throw new AggregateError(
-          [error, rollbackError],
-          `Backstep could not rewind project files (${String(error)}); restoring the current files also failed (${String(rollbackError)})`,
+          [error, recoveryError],
+          `Backstep could not rewind project files (${String(error)}); restoring the current files also failed (${String(recoveryError)})`,
         );
       }
       throw error;
     }
     return changes;
   } finally {
-    await rm(rollbackRoot, { recursive: true, force: true });
+    await rm(recoveryRoot, { recursive: true, force: true });
   }
 }

@@ -85,6 +85,30 @@ test("an unreadable file is reported as uncovered and is never deleted by a Rewi
   assert.equal(await readFile(join(project, "secret.txt"), "utf8"), "user's later edit\n");
 });
 
+test("a currently unreadable file is skipped while other files are rewound", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-current-unreadable-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  await mkdir(project);
+  await writeFile(join(project, "a.txt"), "before a\n");
+  await writeFile(join(project, "secret.txt"), "secret before\n");
+  const snapshot = await captureSnapshot(project, join(directory, "snapshots"));
+
+  await writeFile(join(project, "a.txt"), "after a\n");
+  await writeFile(join(project, "secret.txt"), "user's later secret\n");
+  await chmod(join(project, "secret.txt"), 0o000);
+
+  assert.deepEqual(await previewSnapshot(snapshot, project), [
+    { path: "a.txt", kind: "rewind" },
+    { path: "secret.txt", kind: "skipped", reason: "unreadable" },
+  ]);
+  await rewindSnapshot(snapshot, project);
+  await chmod(join(project, "secret.txt"), 0o600);
+
+  assert.equal(await readFile(join(project, "a.txt"), "utf8"), "before a\n");
+  assert.equal(await readFile(join(project, "secret.txt"), "utf8"), "user's later secret\n");
+});
+
 test("POSIX filenames containing backslashes stay inside the project", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "backstep-backslash-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -174,16 +198,19 @@ test("a Rewind detects and restores changed file permissions", async (t) => {
   assert.equal((await stat(script)).mode & 0o777, 0o755);
 });
 
-test("a snapshot file that becomes oversized is rewound without a misleading skipped notice", async (t) => {
+test("a snapshot file that becomes oversized stops the Rewind and keeps the large file", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "backstep-grow-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const project = join(directory, "project");
   await mkdir(project);
   await writeFile(join(project, "file.bin"), "before\n");
   const snapshot = await captureSnapshot(project, join(directory, "snapshots"));
-  await writeFile(join(project, "file.bin"), Buffer.alloc(20 * 1024 * 1024 + 1, 1));
+  const largeContent = Buffer.alloc(20 * 1024 * 1024 + 1, 1);
+  await writeFile(join(project, "file.bin"), largeContent);
 
-  assert.deepEqual(await previewSnapshot(snapshot, project), [{ path: "file.bin", kind: "rewind" }]);
+  await assert.rejects(previewSnapshot(snapshot, project), { code: "BACKSTEP_SKIPPED_PATH_CONFLICT" });
+  await assert.rejects(rewindSnapshot(snapshot, project), { code: "BACKSTEP_SKIPPED_PATH_CONFLICT" });
+  assert.deepEqual(await readFile(join(project, "file.bin")), largeContent);
 });
 
 test("snapshot storage stays outside the project even when the project is the home directory", () => {
@@ -435,6 +462,42 @@ test("an interrupted capture can be retried for the same Step", async (t) => {
   await rewindSnapshot(retried, project);
 
   assert.equal(await readFile(join(project, "file.txt"), "utf8"), "current\n");
+});
+
+test("a damaged shared object is never restored over the user's current file", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-damaged-object-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  await mkdir(project);
+  await writeFile(join(project, "file.txt"), "before\n");
+  const snapshot = await captureSnapshot(project, snapshots, "step-one");
+  const objects = join(snapshot.directory, "..", "objects");
+  const [object] = await readdir(objects);
+  await writeFile(join(objects, object), "partial");
+  await writeFile(join(project, "file.txt"), "user's later edit\n");
+
+  await assert.rejects(rewindSnapshot(snapshot, project), { code: "BACKSTEP_INVALID_SNAPSHOT" });
+  assert.equal(await readFile(join(project, "file.txt"), "utf8"), "user's later edit\n");
+});
+
+test("capturing repairs a damaged shared object before publishing a new record", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-repair-object-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  await mkdir(project);
+  await writeFile(join(project, "file.txt"), "correct content\n");
+  const first = await captureSnapshot(project, snapshots, "step-one");
+  const objects = join(first.directory, "..", "objects");
+  const [object] = await readdir(objects);
+  await writeFile(join(objects, object), "partial");
+
+  const second = await captureSnapshot(project, snapshots, "step-two");
+  await writeFile(join(project, "file.txt"), "later\n");
+  await rewindSnapshot(second, project);
+
+  assert.equal(await readFile(join(project, "file.txt"), "utf8"), "correct content\n");
 });
 
 test("a damaged snapshot record can be recaptured without following a manifest symlink", async (t) => {
