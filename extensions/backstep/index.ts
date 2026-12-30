@@ -1,12 +1,15 @@
 import type { ExtensionAPI, SessionEntry, ToolCall } from "@step-harness/coding-agent";
 import {
   captureSnapshot,
+  InvalidSnapshotError,
   loadSnapshot,
   previewSnapshot,
   pruneAllSnapshots,
   rewindSnapshot,
   snapshotBase,
   snapshotRoot,
+  SkippedPathConflictError,
+  SnapshotLimitError,
   type FileChange,
   type FileSnapshot,
   type SkipReason,
@@ -30,7 +33,7 @@ function assistantParent(entries: SessionEntry[]): string | undefined {
 }
 
 function isCommandTool(toolName: string): boolean {
-  return toolName === "bash" || toolName === "powershell";
+  return toolName === "run_command" || toolName === "bash" || toolName === "powershell";
 }
 
 function describeChange(change: FileChange): string {
@@ -39,9 +42,24 @@ function describeChange(change: FileChange): string {
 }
 
 function previewMessage(changes: FileChange[], commandsDropped: boolean): string {
-  const lines = changes.length > 0
-    ? changes.map(describeChange)
-    : ["No project files would change."];
+  const fileChanges = changes.filter((change) => change.kind !== "skipped");
+  const skipped = changes.filter((change) => change.kind === "skipped");
+  const lines = fileChanges.slice(0, 20).map(describeChange);
+  if (fileChanges.length > 20) {
+    lines.push(`... and ${fileChanges.length - 20} more file${fileChanges.length - 20 === 1 ? "" : "s"} would change.`);
+  }
+  if (fileChanges.length === 0) lines.push("No project files would change.");
+
+  const dependencies = skipped.filter((change) => change.reason === "dependency");
+  for (const change of dependencies) lines.push(`Dependency folder: ${change.path} (not restored)`);
+
+  const git = skipped.filter((change) => change.reason === "git");
+  if (git.length > 0) lines.push(`Git's own data: ${git.map((change) => change.path).join(", ")} (not restored)`);
+
+  const otherSkipped = skipped.filter((change) => change.reason !== "dependency" && change.reason !== "git");
+  for (const change of otherSkipped.slice(0, 20)) lines.push(describeChange(change));
+  if (otherSkipped.length > 20) lines.push(`... and ${otherSkipped.length - 20} more skipped paths.`);
+
   if (commandsDropped) {
     lines.push("", "Warning: effects outside the project stay when the dropped Steps ran commands.");
   }
@@ -52,6 +70,7 @@ const SKIP_LABELS: Record<SkipReason, string> = {
   git: "Git's own data",
   dependency: "dependency folder",
   large: "single file over 20 MB",
+  unreadable: "file that could not be read",
 };
 
 function skippedNotice(changes: FileChange[]): string | undefined {
@@ -95,9 +114,13 @@ function collectSteps(entries: SessionEntry[]): Step[] {
 
 export default function backstep(pi: ExtensionAPI): void {
   const snapshots = new Map<string, FileSnapshot>();
+  const unavailableSnapshots = new Set<string>();
+  let limitNoticeShown = false;
 
   pi.on("session_start", async (_event, ctx) => {
     snapshots.clear();
+    unavailableSnapshots.clear();
+    limitNoticeShown = false;
     try {
       await pruneAllSnapshots();
     } catch (error) {
@@ -107,7 +130,7 @@ export default function backstep(pi: ExtensionAPI): void {
 
   pi.on("tool_call", async (_event, ctx) => {
     const parentId = assistantParent(ctx.sessionManager.getBranch());
-    if (!parentId || snapshots.has(parentId)) return;
+    if (!parentId || snapshots.has(parentId) || unavailableSnapshots.has(parentId)) return;
     try {
       snapshots.set(parentId, await captureSnapshot(
         ctx.cwd,
@@ -115,7 +138,17 @@ export default function backstep(pi: ExtensionAPI): void {
         parentId,
       ));
     } catch (error) {
-      ctx.ui.notify(`Backstep could not snapshot project files: ${String(error)}`, "warning");
+      unavailableSnapshots.add(parentId);
+      if (error instanceof SnapshotLimitError && !limitNoticeShown) {
+        limitNoticeShown = true;
+        const limit = error.limit === "files" ? "20,000-file" : "1 GB";
+        ctx.ui.notify(
+          `Backstep snapshot limit: the project exceeds the ${limit} limit. File snapshots are unavailable for this Step.`,
+          "warning",
+        );
+      } else if (!(error instanceof SnapshotLimitError)) {
+        ctx.ui.notify(`Backstep could not snapshot project files: ${String(error)}`, "warning");
+      }
     }
   });
 
@@ -146,7 +179,7 @@ export default function backstep(pi: ExtensionAPI): void {
         try {
           step.snapshot = await loadSnapshot(root, step.parentId, ctx.cwd);
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !(error instanceof InvalidSnapshotError)) throw error;
           unavailable++;
         }
       }
@@ -164,7 +197,16 @@ export default function backstep(pi: ExtensionAPI): void {
 
       const step = available.find((candidate) => candidate.label === selected);
       if (!step?.snapshot) return;
-      const changes = await previewSnapshot(step.snapshot, ctx.cwd);
+      let changes: FileChange[];
+      try {
+        changes = await previewSnapshot(step.snapshot, ctx.cwd);
+      } catch (error) {
+        if (error instanceof SkippedPathConflictError) {
+          ctx.ui.notify(error.message, "warning");
+          return;
+        }
+        throw error;
+      }
       const commandsDropped = steps.slice(steps.indexOf(step)).some((candidate) => candidate.command);
       const confirmed = await ctx.ui.confirm(
         "Rewind conversation and files?",

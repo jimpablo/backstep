@@ -44,7 +44,7 @@ async function startBackstep(
     "--no-themes",
     "--no-context-files",
     "--no-update-check",
-    "--tools", "read,bash,edit,write",
+    "--tools", "read,run_command,bash,edit,write",
     "--approve",
     "--provider", "scripted",
     "--model", "scripted/scripted",
@@ -296,7 +296,7 @@ test("a chosen Step previews and restores files, including files ignored by Git"
   assert.match(confirmation.message!, /changed\.txt/);
   assert.match(confirmation.message!, /created\.txt/);
   assert.match(confirmation.message!, /ignored\.txt/);
-  assert.match(confirmation.message!, /Skipped \(not restored\): node_modules\/dependency\.js/);
+  assert.match(confirmation.message!, /Dependency folder: node_modules/);
   assert.match(confirmation.message!, /outside the project/i);
   assert.equal(await readFile(join(project, "changed.txt"), "utf8"), "after");
 
@@ -308,6 +308,95 @@ test("a chosen Step previews and restores files, including files ignored by Git"
   assert.equal(await readFile(join(project, "ignored.txt"), "utf8"), "ignored before\n");
   assert.equal(await readFile(join(project, "node_modules", "dependency.js"), "utf8"), "dependency-after");
   await assert.rejects(readFile(join(project, "created.txt")), { code: "ENOENT" });
+});
+
+test("the confirmation caps file changes and groups skipped paths", async (t) => {
+  const { client } = await startBackstep(t, [
+    { type: "tool", name: "run_command", arguments: {
+      command: "for i in $(seq 0 24); do printf after > file-$i.txt; done; printf dependency-after > node_modules/dependency.js",
+    } },
+    { type: "text", text: "Original branch finished" },
+  ], [], async (project) => {
+    for (let index = 0; index < 25; index++) {
+      await writeFile(join(project, `file-${index}.txt`), "before\n");
+    }
+    await mkdir(join(project, "node_modules"));
+    await writeFile(join(project, "node_modules", "dependency.js"), "before\n");
+    await mkdir(join(project, ".git"));
+    await writeFile(join(project, ".git", "HEAD"), "ref: refs/heads/main\n");
+  });
+  await client.command("prompt", { message: "Change these files." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = client.frames.length - 1;
+  client.send("prompt", { message: "/backstep" });
+  const selection = await client.nextUi("select", beforeCommand);
+  client.respondUi(selection, { value: selection.options![0] });
+  const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
+  const lines = confirmation.message!.split("\n");
+  const fileLines = lines.filter((line) => /^(Rewind|Delete):/.test(line));
+
+  assert.equal(fileLines.length, 20);
+  assert.match(confirmation.message!, /5 more/);
+  assert.match(confirmation.message!, /Dependency folder: node_modules/);
+  assert.doesNotMatch(confirmation.message!, /\.git\/HEAD/);
+  assert.ok(lines.indexOf(fileLines.at(-1)!) < lines.findIndex((line) => line.includes("Dependency folder:")));
+  client.respondUi(confirmation, { confirmed: false });
+});
+
+test("a skipped-path conflict stops before confirmation and explains why", async (t) => {
+  const { client, project } = await startBackstep(t, [
+    { type: "tool", name: "run_command", arguments: {
+      command: "rm file.txt; mkdir -p file.txt/.git; printf 'ref: refs/heads/keep\\n' > file.txt/.git/HEAD",
+    } },
+    { type: "text", text: "Original branch finished" },
+  ], [], async (directory) => {
+    await writeFile(join(directory, "file.txt"), "before\n");
+  });
+  await client.command("prompt", { message: "Replace the file." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = client.frames.length - 1;
+  client.send("prompt", { message: "/backstep" });
+  const selection = await client.nextUi("select", beforeCommand);
+  client.respondUi(selection, { value: selection.options![0] });
+  const notice = await client.nextUi("notify", client.frames.indexOf(selection));
+
+  assert.match(notice.message!, /skipped data.*Nothing changed/i);
+  assert.equal(notice.notifyType, "warning");
+  assert.equal(await readFile(join(project, "file.txt", ".git", "HEAD"), "utf8"), "ref: refs/heads/keep\n");
+  await client.waitFor(
+    (frame) => frame.type === "response" && frame.command === "prompt"
+      && client.frames.indexOf(frame) > client.frames.indexOf(notice),
+    "skipped-path conflict command response",
+  );
+});
+
+test("a snapshot limit is reported once per session and creates no Step snapshot", async (t) => {
+  const { client, home } = await startBackstep(t, [
+    { type: "tools", calls: [
+      { name: "read", arguments: { path: "file-0.txt" } },
+      { name: "read", arguments: { path: "file-1.txt" } },
+    ] },
+    { type: "text", text: "Original branch finished" },
+  ], [], async (project) => {
+    for (let index = 0; index < 20_001; index++) {
+      await writeFile(join(project, `file-${index}.txt`), "");
+    }
+  });
+  await client.command("prompt", { message: "Inspect the project." });
+  await client.settledAfter(-1);
+
+  const notices = client.frames.filter((frame) =>
+    frame.type === "extension_ui_request"
+    && frame.method === "notify"
+    && /snapshot limit/i.test(frame.message ?? ""));
+  assert.equal(notices.length, 1);
+
+  const projects = join(home, ".local", "share", "backstep", "snapshots");
+  const projectSnapshots = join(projects, (await readdir(projects))[0]);
+  const sessionSnapshots = join(projectSnapshots, (await readdir(projectSnapshots))[0]);
+  assert.deepEqual(await readdir(sessionSnapshots), []);
 });
 
 test("a Step without a snapshot cannot be chosen", async (t) => {
@@ -339,10 +428,59 @@ test("a Step without a snapshot cannot be chosen", async (t) => {
   client.respondUi(selection, { cancelled: true });
 });
 
+test("a damaged snapshot record does not hide the other Steps", async (t) => {
+  const { client, home } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf first" } },
+    { type: "tool", name: "bash", arguments: { command: "printf second" } },
+    { type: "text", text: "Original branch finished" },
+  ]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const projects = join(home, ".local", "share", "backstep", "snapshots");
+  const projectSnapshots = join(projects, (await readdir(projects))[0]);
+  const sessionSnapshots = join(projectSnapshots, (await readdir(projectSnapshots))[0]);
+  const snapshots = await readdir(sessionSnapshots);
+  const oldest = (await Promise.all(snapshots.map(async (name) => ({
+    name,
+    mtimeMs: (await stat(join(sessionSnapshots, name))).mtimeMs,
+  })))).sort((a, b) => a.mtimeMs - b.mtimeMs)[0];
+  await writeFile(join(sessionSnapshots, oldest.name, "manifest.json"), "{damaged");
+
+  const beforeCommand = client.frames.length - 1;
+  client.send("prompt", { message: "/backstep" });
+  const selection = await client.nextUi("select", beforeCommand);
+  assert.equal(selection.options!.length, 1);
+  assert.match(selection.options![0], /Step 2/);
+  assert.equal(client.frames.some((frame) => frame.type === "extension_error"), false);
+  client.respondUi(selection, { cancelled: true });
+});
+
 test("the confirmation warns about outside effects from any dropped command Step", async (t) => {
   const { client } = await startBackstep(t, [
     { type: "tool", name: "read", arguments: { path: "file.txt" } },
     { type: "tool", name: "bash", arguments: { command: "printf outside" } },
+    { type: "text", text: "Original branch finished" },
+  ], [], async (project) => {
+    await writeFile(join(project, "file.txt"), "contents\n");
+  });
+  await client.command("prompt", { message: "Inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = client.frames.length - 1;
+  client.send("prompt", { message: "/backstep" });
+  const selection = await client.nextUi("select", beforeCommand);
+  assert.match(selection.options![0], /Step 1.*read/);
+  client.respondUi(selection, { value: selection.options![0] });
+  const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
+  assert.match(confirmation.message!, /effects outside the project stay/i);
+  client.respondUi(confirmation, { confirmed: false });
+});
+
+test("the confirmation warns about outside effects from the real run_command tool", async (t) => {
+  const { client } = await startBackstep(t, [
+    { type: "tool", name: "read", arguments: { path: "file.txt" } },
+    { type: "tool", name: "run_command", arguments: { command: "printf outside" } },
     { type: "text", text: "Original branch finished" },
   ], [], async (project) => {
     await writeFile(join(project, "file.txt"), "contents\n");

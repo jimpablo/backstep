@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -40,6 +40,49 @@ test("a Rewind restores deleted, overwritten and new files, including ignored fi
   assert.equal(await readFile(join(project, "changed.txt"), "utf8"), "before\n");
   assert.equal(await readFile(join(project, "ignored.txt"), "utf8"), "ignored before\n");
   await assert.rejects(readFile(join(project, "created.txt")), { code: "ENOENT" });
+});
+
+test("a failed Rewind puts the current project state back", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-rewind-failure-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const locked = join(project, "locked");
+  await mkdir(locked, { recursive: true });
+  await writeFile(join(project, "a.txt"), "before a\n");
+  await writeFile(join(locked, "z.txt"), "before z\n");
+  const snapshot = await captureSnapshot(project, join(directory, "snapshots"));
+
+  await writeFile(join(project, "a.txt"), "user's later edit\n");
+  await rm(join(locked, "z.txt"));
+  await chmod(locked, 0o500);
+
+  await assert.rejects(rewindSnapshot(snapshot, project));
+  await chmod(locked, 0o700);
+
+  assert.equal(await readFile(join(project, "a.txt"), "utf8"), "user's later edit\n");
+  await assert.rejects(readFile(join(locked, "z.txt")), { code: "ENOENT" });
+});
+
+test("an unreadable file is reported as uncovered and is never deleted by a Rewind", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-unreadable-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  await mkdir(project);
+  await writeFile(join(project, "readable.txt"), "before\n");
+  await writeFile(join(project, "secret.txt"), "secret before\n");
+  await chmod(join(project, "secret.txt"), 0o000);
+
+  const snapshot = await captureSnapshot(project, join(directory, "snapshots"));
+  assert.equal(snapshot.skipped["secret.txt"].reason, "unreadable");
+  assert.equal(snapshot.files["readable.txt"].kind, "file");
+
+  await chmod(join(project, "secret.txt"), 0o600);
+  await writeFile(join(project, "secret.txt"), "user's later edit\n");
+  await writeFile(join(project, "readable.txt"), "after\n");
+  await rewindSnapshot(snapshot, project);
+
+  assert.equal(await readFile(join(project, "readable.txt"), "utf8"), "before\n");
+  assert.equal(await readFile(join(project, "secret.txt"), "utf8"), "user's later edit\n");
 });
 
 test("POSIX filenames containing backslashes stay inside the project", async (t) => {
@@ -114,6 +157,23 @@ test("a symlink present at snapshot time is restored as a symlink", async (t) =>
   assert.equal(await readlink(join(project, "link.txt")), "../outside.txt");
 });
 
+test("a Rewind detects and restores changed file permissions", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-mode-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  await mkdir(project);
+  const script = join(project, "script.sh");
+  await writeFile(script, "#!/bin/sh\nprintf run\n");
+  await chmod(script, 0o755);
+  const snapshot = await captureSnapshot(project, join(directory, "snapshots"));
+
+  await chmod(script, 0o644);
+  assert.deepEqual(await previewSnapshot(snapshot, project), [{ path: "script.sh", kind: "rewind" }]);
+  await rewindSnapshot(snapshot, project);
+
+  assert.equal((await stat(script)).mode & 0o777, 0o755);
+});
+
 test("a snapshot file that becomes oversized is rewound without a misleading skipped notice", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "backstep-grow-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -172,6 +232,24 @@ test("rewinding handles files replaced by directories and directories replaced b
   );
 });
 
+test("a Rewind stops instead of deleting skipped data under a replaced file", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-skipped-conflict-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  await mkdir(project);
+  await writeFile(join(project, "file.txt"), "before\n");
+  const snapshot = await captureSnapshot(project, join(directory, "snapshots"));
+
+  await rm(join(project, "file.txt"));
+  await mkdir(join(project, "file.txt", ".git"), { recursive: true });
+  const gitHead = join(project, "file.txt", ".git", "HEAD");
+  await writeFile(gitHead, "ref: refs/heads/keep\n");
+
+  await assert.rejects(previewSnapshot(snapshot, project), { code: "BACKSTEP_SKIPPED_PATH_CONFLICT" });
+  await assert.rejects(rewindSnapshot(snapshot, project), { code: "BACKSTEP_SKIPPED_PATH_CONFLICT" });
+  assert.equal(await readFile(gitHead, "utf8"), "ref: refs/heads/keep\n");
+});
+
 test("the preview lists file changes before anything is restored", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "backstep-preview-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -207,8 +285,8 @@ test("dependencies, Git data and files over 20 MB are skipped and reported when 
   await writeFile(join(project, "large.bin"), Buffer.alloc(20 * 1024 * 1024 + 1, 1));
   const snapshot = await captureSnapshot(project, snapshots);
   assert.deepEqual(snapshot.files, {});
-  assert.equal(snapshot.skipped["node_modules/dependency.js"].reason, "dependency");
-  assert.equal(snapshot.skipped["nested/.git/HEAD"].reason, "git");
+  assert.equal(snapshot.skipped["node_modules"].reason, "dependency");
+  assert.equal(snapshot.skipped["nested/.git"].reason, "git");
   assert.deepEqual(snapshot.skipped["large.bin"], { reason: "large", size: 20 * 1024 * 1024 + 1, mtimeMs: (await stat(join(project, "large.bin"))).mtimeMs });
   assert.equal((await stat(snapshot.directory)).mode & 0o777, 0o700);
   assert.equal((await stat(join(snapshot.directory, "manifest.json"))).mode & 0o777, 0o600);
@@ -220,8 +298,8 @@ test("dependencies, Git data and files over 20 MB are skipped and reported when 
   const changes = await previewSnapshot(snapshot, project);
 
   assert.ok(changes.some((change) => change.path === "large.bin" && change.reason === "large"));
-  assert.ok(changes.some((change) => change.path === "node_modules/dependency.js" && change.reason === "dependency"));
-  assert.ok(changes.some((change) => change.path === "nested/.git/HEAD" && change.reason === "git"));
+  assert.ok(changes.some((change) => change.path === "node_modules" && change.reason === "dependency"));
+  assert.ok(changes.some((change) => change.path === "nested/.git" && change.reason === "git"));
   assert.deepEqual(snapshot.files, {});
 
   await rewindSnapshot(snapshot, project);
@@ -264,6 +342,64 @@ test("capturing and restoring files leaves Git history, index, stash and branche
   assert.deepEqual(await gitState(), beforeRestore);
 });
 
+test("unchanged file content is stored once across Steps", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-dedup-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  await mkdir(project);
+  await writeFile(join(project, "same.txt"), "same content\n");
+
+  await captureSnapshot(project, snapshots, "step-one");
+  await captureSnapshot(project, snapshots, "step-two");
+
+  assert.deepEqual(await readdir(join(snapshots, "objects")), [
+    "f953bbd204bb867e48a6ff774cffa3dcffd02c6580e8f1d00c37dbbaa743d6c8",
+  ]);
+});
+
+test("capture stops at the file limit and takes no snapshot", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-file-limit-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  await mkdir(project);
+  for (let index = 0; index < 20_002; index++) {
+    await writeFile(join(project, `file-${index}.txt`), "");
+  }
+
+  await assert.rejects(
+    captureSnapshot(project, snapshots, "too-many-files"),
+    (error: NodeJS.ErrnoException & { limit?: string; observed?: number }) =>
+      error.code === "BACKSTEP_SNAPSHOT_LIMIT"
+      && error.limit === "files"
+      && error.observed === 20_001,
+  );
+  assert.deepEqual(await readdir(snapshots), []);
+});
+
+test("capture stops at the total-size limit without copying the rest", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-size-limit-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  await mkdir(project);
+  for (let index = 0; index < 52; index++) {
+    const path = join(project, `file-${index}.bin`);
+    await writeFile(path, "");
+    await truncate(path, 20 * 1024 * 1024);
+  }
+
+  await assert.rejects(
+    captureSnapshot(project, snapshots, "too-large"),
+    (error: NodeJS.ErrnoException & { limit?: string; observed?: number }) =>
+      error.code === "BACKSTEP_SNAPSHOT_LIMIT"
+      && error.limit === "bytes"
+      && error.observed === 52 * 20 * 1024 * 1024,
+  );
+  assert.deepEqual(await readdir(snapshots), []);
+});
+
 test("a Step snapshot can be found again by its key after a restart", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "backstep-key-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -298,6 +434,28 @@ test("an interrupted capture can be retried for the same Step", async (t) => {
   const retried = await captureSnapshot(project, snapshots, "parent-entry");
   await rewindSnapshot(retried, project);
 
+  assert.equal(await readFile(join(project, "file.txt"), "utf8"), "current\n");
+});
+
+test("a damaged snapshot record can be recaptured without following a manifest symlink", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-damaged-record-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  const outside = join(directory, "outside.json");
+  await mkdir(project);
+  await writeFile(join(project, "file.txt"), "before\n");
+  const first = await captureSnapshot(project, snapshots, "parent-entry");
+  await writeFile(outside, "outside must stay\n");
+  await rm(join(first.directory, "manifest.json"));
+  const { symlink } = await import("node:fs/promises");
+  await symlink(outside, join(first.directory, "manifest.json"));
+  await writeFile(join(project, "file.txt"), "current\n");
+
+  const retried = await captureSnapshot(project, snapshots, "parent-entry");
+  await rewindSnapshot(retried, project);
+
+  assert.equal(await readFile(outside, "utf8"), "outside must stay\n");
   assert.equal(await readFile(join(project, "file.txt"), "utf8"), "current\n");
 });
 
@@ -353,6 +511,36 @@ test("an incomplete snapshot directory is removed after seven days", async (t) =
   await pruneSnapshots(snapshots);
 
   await assert.rejects(stat(incomplete), { code: "ENOENT" });
+});
+
+test("expired snapshots also remove their unreferenced shared objects", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-prune-objects-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  await mkdir(project);
+  await writeFile(join(project, "file.txt"), "shared content\n");
+  const first = await captureSnapshot(project, snapshots, "step-one");
+  const second = await captureSnapshot(project, snapshots, "step-two");
+  const fresh = await captureSnapshot(project, snapshots, "step-three");
+  const eightDays = 8 * 24 * 60 * 60 * 1000;
+  for (const snapshot of [first, second]) {
+    await writeFile(join(snapshot.directory, "manifest.json"), JSON.stringify({
+      ...snapshot,
+      createdAt: snapshot.createdAt - eightDays,
+    }));
+  }
+
+  await pruneSnapshots(snapshots);
+  assert.equal((await readdir(join(snapshots, "objects"))).length, 1);
+
+  await writeFile(join(fresh.directory, "manifest.json"), JSON.stringify({
+    ...fresh,
+    createdAt: fresh.createdAt - eightDays,
+  }));
+  await pruneSnapshots(snapshots);
+
+  assert.deepEqual(await readdir(join(snapshots, "objects")), []);
 });
 
 test("all snapshot storage bases are pruned, including the temporary fallback", async (t) => {

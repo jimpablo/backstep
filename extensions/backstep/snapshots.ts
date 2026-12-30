@@ -1,16 +1,46 @@
-import { createHash } from "node:crypto";
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, opendir, readFile, readdir, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_FILES = 20_000;
+const MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const DEPENDENCY_DIRECTORIES = new Set([
   "node_modules", "bower_components", "vendor", ".venv", "venv", ".tox",
   ".yarn", ".pnpm-store", "__pycache__",
 ]);
 
-export type SkipReason = "git" | "dependency" | "large";
+export type SkipReason = "git" | "dependency" | "large" | "unreadable";
+
+export class SnapshotLimitError extends Error {
+  readonly code = "BACKSTEP_SNAPSHOT_LIMIT";
+
+  constructor(readonly limit: "files" | "bytes", readonly observed: number) {
+    super(`Backstep snapshot limit exceeded: ${observed} ${limit}`);
+    this.name = "SnapshotLimitError";
+  }
+}
+
+export class SkippedPathConflictError extends Error {
+  readonly code = "BACKSTEP_SKIPPED_PATH_CONFLICT";
+
+  constructor(readonly mutationPath: string, readonly skippedPath: string, readonly reason: SkipReason) {
+    super(`Backstep could not rewind project files: changing ${mutationPath} would affect skipped data at ${skippedPath} (${reason}). Nothing changed.`);
+    this.name = "SkippedPathConflictError";
+  }
+}
+
+export class InvalidSnapshotError extends Error {
+  readonly code = "BACKSTEP_INVALID_SNAPSHOT";
+
+  constructor(detail: string) {
+    super(`Backstep snapshot record is damaged: ${detail}`);
+    this.name = "InvalidSnapshotError";
+  }
+}
 
 interface SkippedPath {
   reason: SkipReason;
@@ -56,43 +86,76 @@ interface ScanResult {
 async function scanProject(root: string): Promise<ScanResult> {
   const files: Record<string, FileRecord> = {};
   const skipped: Record<string, SkippedPath> = {};
+  let fileCount = 0;
+  let totalBytes = 0;
 
-  async function walk(directory: string, inheritedSkip?: SkipReason): Promise<void> {
-    const entries = await readdir(directory, { withFileTypes: true });
-    for (const entry of entries) {
+  function checkFile(size: number): void {
+    if (fileCount + 1 > MAX_FILES) throw new SnapshotLimitError("files", fileCount + 1);
+    if (totalBytes + size > MAX_TOTAL_BYTES) throw new SnapshotLimitError("bytes", totalBytes + size);
+  }
+
+  function countFile(size: number): void {
+    fileCount++;
+    totalBytes += size;
+  }
+
+  function isUnreadable(error: unknown): boolean {
+    return ["EACCES", "EPERM", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "");
+  }
+
+  async function walk(directory: string): Promise<void> {
+    const directoryHandle = await opendir(directory);
+    for await (const entry of directoryHandle) {
       const path = join(directory, entry.name);
       const name = relative(root, path).split(sep).join("/");
-      const stat = await lstat(path);
-      if (inheritedSkip) {
-        skipped[name] = {
-          reason: inheritedSkip,
-          size: stat.size,
-          mtimeMs: stat.mtimeMs,
-        };
-        if (entry.isDirectory()) await walk(path, inheritedSkip);
-      } else if (entry.name === ".git") {
+      let stat;
+      try {
+        stat = await lstat(path);
+      } catch (error) {
+        if (!isUnreadable(error)) throw error;
+        skipped[name] = { reason: "unreadable" };
+        continue;
+      }
+      if (entry.name === ".git") {
         skipped[name] = { reason: "git", size: stat.size, mtimeMs: stat.mtimeMs };
-        if (entry.isDirectory()) await walk(path, "git");
       } else if (entry.isSymbolicLink()) {
-        files[name] = { kind: "symlink", target: await readlink(path) };
+        checkFile(0);
+        try {
+          files[name] = { kind: "symlink", target: await readlink(path) };
+          countFile(0);
+        } catch (error) {
+          if (!isUnreadable(error)) throw error;
+          skipped[name] = { reason: "unreadable" };
+        }
       } else if (entry.isDirectory()) {
         if (DEPENDENCY_DIRECTORIES.has(entry.name)) {
           skipped[name] = { reason: "dependency", size: stat.size, mtimeMs: stat.mtimeMs };
-          await walk(path, "dependency");
         } else {
-          await walk(path);
+          try {
+            await walk(path);
+          } catch (error) {
+            if (!isUnreadable(error)) throw error;
+            skipped[name] = { reason: "unreadable" };
+          }
         }
       } else if (entry.isFile()) {
         if (stat.size > MAX_FILE_BYTES) {
           skipped[name] = { reason: "large", size: stat.size, mtimeMs: stat.mtimeMs };
         } else {
-          const content = await readFile(path);
-          files[name] = {
-            kind: "file",
-            hash: createHash("sha256").update(content).digest("hex"),
-            size: stat.size,
-            mode: stat.mode & 0o777,
-          };
+          checkFile(stat.size);
+          try {
+            const content = await readFile(path);
+            files[name] = {
+              kind: "file",
+              hash: createHash("sha256").update(content).digest("hex"),
+              size: stat.size,
+              mode: stat.mode & 0o777,
+            };
+            countFile(stat.size);
+          } catch (error) {
+            if (!isUnreadable(error)) throw error;
+            skipped[name] = { reason: "unreadable" };
+          }
         }
       }
     }
@@ -105,7 +168,26 @@ async function scanProject(root: string): Promise<ScanResult> {
 function sameFile(left: FileRecord | undefined, right: FileRecord | undefined): boolean {
   if (!left || !right || left.kind !== right.kind) return false;
   if (left.kind === "symlink" && right.kind === "symlink") return left.target === right.target;
-  return left.kind === "file" && right.kind === "file" && left.hash === right.hash;
+  return left.kind === "file" && right.kind === "file"
+    && left.hash === right.hash && left.mode === right.mode;
+}
+
+function storedObject(snapshot: FileSnapshot, record: RegularFileRecord): string {
+  return join(dirname(snapshot.directory), "objects", record.hash);
+}
+
+async function copyStoredFile(
+  snapshot: FileSnapshot,
+  name: string,
+  record: RegularFileRecord,
+  destination: string,
+): Promise<void> {
+  try {
+    await copyFile(storedObject(snapshot, record), destination);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    await copyFile(join(snapshot.directory, "files", name), destination);
+  }
 }
 
 function snapshotDirectory(snapshotRoot: string, key: string): string {
@@ -140,12 +222,57 @@ export function snapshotRoot(projectRoot: string, sessionId: string): string {
   return join(snapshotBase(projectRoot), project, sessionId);
 }
 
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isSafeRelativePath(name: string): boolean {
+  return name.length > 0 && !isAbsolute(name)
+    && name.split("/").every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+}
+
+function isFileSnapshot(value: unknown, directory: string, projectRoot: string): value is FileSnapshot {
+  if (!isObject(value) || value.version !== 1 || value.directory !== directory
+    || value.root !== resolve(projectRoot) || typeof value.id !== "string"
+    || typeof value.createdAt !== "number" || !isObject(value.files) || !isObject(value.skipped)) {
+    return false;
+  }
+  for (const [name, record] of Object.entries(value.files)) {
+    if (!isSafeRelativePath(name) || !isObject(record)) return false;
+    if (record.kind === "symlink") {
+      if (typeof record.target !== "string") return false;
+    } else if (record.kind === "file") {
+      if (typeof record.hash !== "string" || !/^[a-f0-9]{64}$/.test(record.hash)
+        || typeof record.size !== "number" || typeof record.mode !== "number") return false;
+    } else {
+      return false;
+    }
+  }
+  for (const [name, skipped] of Object.entries(value.skipped)) {
+    if (!isSafeRelativePath(name) || !isObject(skipped)
+      || !["git", "dependency", "large", "unreadable"].includes(String(skipped.reason))) return false;
+  }
+  return value.id === basename(directory);
+}
+
 export async function loadSnapshot(snapshotRoot: string, key: string, projectRoot: string): Promise<FileSnapshot> {
-  const snapshot = JSON.parse(await readFile(
-    join(snapshotDirectory(snapshotRoot, key), "manifest.json"),
-    "utf8",
-  )) as FileSnapshot;
-  if (snapshot.root !== resolve(projectRoot)) throw new Error("Snapshot belongs to a different project");
+  const directory = snapshotDirectory(snapshotRoot, key);
+  let contents: string;
+  try {
+    contents = await readFile(join(directory, "manifest.json"), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw error;
+    throw new InvalidSnapshotError(String(error));
+  }
+  let snapshot: unknown;
+  try {
+    snapshot = JSON.parse(contents);
+  } catch {
+    throw new InvalidSnapshotError("manifest.json is not valid JSON");
+  }
+  if (!isFileSnapshot(snapshot, directory, projectRoot)) {
+    throw new InvalidSnapshotError("manifest.json has an invalid shape or project root");
+  }
   return snapshot;
 }
 
@@ -153,20 +280,20 @@ export async function captureSnapshot(projectRoot: string, snapshotRoot: string,
   const root = resolve(projectRoot);
   await mkdir(snapshotRoot, { recursive: true, mode: 0o700 });
   await chmod(snapshotRoot, 0o700);
-  const directory = key
-    ? snapshotDirectory(snapshotRoot, key)
-    : await mkdtemp(join(snapshotRoot, "step-"));
   if (key) {
     try {
       return await loadSnapshot(snapshotRoot, key, root);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      await rm(directory, { recursive: true, force: true });
-      await mkdir(directory, { mode: 0o700 });
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !(error instanceof InvalidSnapshotError)) throw error;
     }
   }
-  await chmod(directory, 0o700);
   const snapshot = await scanProject(root);
+  const directory = key
+    ? snapshotDirectory(snapshotRoot, key)
+    : await mkdtemp(join(snapshotRoot, "step-"));
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await chmod(directory, 0o700);
+  await rm(join(directory, "files"), { recursive: true, force: true });
   const result: FileSnapshot = {
     version: 1,
     id: basename(directory),
@@ -183,12 +310,30 @@ export async function captureSnapshot(projectRoot: string, snapshotRoot: string,
     if (record.kind === "symlink") {
       await symlink(record.target, stored);
     } else {
-      await copyFile(join(root, name), stored);
-      await chmod(stored, 0o600);
+      const object = join(snapshotRoot, "objects", record.hash);
+      await mkdir(dirname(object), { recursive: true, mode: 0o700 });
+      try {
+        await copyFile(join(root, name), object, constants.COPYFILE_EXCL);
+        await chmod(object, 0o600);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
     }
     result.files[name] = record;
   }
-  await writeFile(join(directory, "manifest.json"), JSON.stringify(result), { mode: 0o600 });
+  const manifest = join(directory, "manifest.json");
+  try {
+    if ((await lstat(manifest)).isDirectory()) await rm(manifest, { recursive: true, force: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const temporary = join(directory, `.manifest-${process.pid}-${randomUUID()}.tmp`);
+  try {
+    await writeFile(temporary, JSON.stringify(result), { mode: 0o600, flag: "wx" });
+    await rename(temporary, manifest);
+  } finally {
+    await rm(temporary, { force: true });
+  }
   return result;
 }
 
@@ -201,14 +346,21 @@ function planChanges(snapshot: FileSnapshot, current: ScanResult): FileChange[] 
     if (!snapshot.files[name] && !snapshot.skipped[name]) changes.push({ path: name, kind: "delete" });
   }
   for (const [name, before] of Object.entries(snapshot.skipped)) {
-    const after = current.skipped[name];
-    if (after?.reason !== before.reason || after?.size !== before.size || after?.mtimeMs !== before.mtimeMs) {
-      changes.push({ path: name, kind: "skipped", reason: after?.reason ?? before.reason });
-    }
+    changes.push({ path: name, kind: "skipped", reason: current.skipped[name]?.reason ?? before.reason });
   }
   for (const [name, after] of Object.entries(current.skipped)) {
     if (!snapshot.skipped[name] && !snapshot.files[name]) {
       changes.push({ path: name, kind: "skipped", reason: after.reason });
+    }
+  }
+  for (const change of changes) {
+    if (change.kind === "skipped") continue;
+    for (const [skippedPath, skipped] of Object.entries(current.skipped)) {
+      const samePath = change.path === skippedPath;
+      const nested = change.path.startsWith(`${skippedPath}/`) || skippedPath.startsWith(`${change.path}/`);
+      if ((samePath && skipped.reason !== "large") || nested) {
+        throw new SkippedPathConflictError(change.path, skippedPath, skipped.reason);
+      }
     }
   }
   return changes.sort((a, b) => a.path.localeCompare(b.path));
@@ -219,7 +371,40 @@ export async function previewSnapshot(snapshot: FileSnapshot, projectRoot: strin
   return planChanges(snapshot, await scanProject(snapshot.root));
 }
 
+async function pruneObjects(objects: string): Promise<void> {
+  const referenced = new Set<string>();
+  let sessionEntries;
+  try {
+    sessionEntries = await readdir(dirname(objects), { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  for (const entry of sessionEntries) {
+    if (!entry.isDirectory() || !entry.name.startsWith("step-")) continue;
+    try {
+      const manifest = JSON.parse(await readFile(join(dirname(objects), entry.name, "manifest.json"), "utf8")) as Partial<FileSnapshot>;
+      for (const record of Object.values(manifest.files ?? {})) {
+        if (record.kind === "file") referenced.add(record.hash);
+      }
+    } catch {
+      // Damaged and incomplete records do not keep shared objects alive.
+    }
+  }
+  let objectEntries;
+  try {
+    objectEntries = await readdir(objects);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  for (const name of objectEntries) {
+    if (!referenced.has(name)) await rm(join(objects, name), { recursive: true, force: true });
+  }
+}
+
 export async function pruneSnapshots(snapshotRoot: string, now = Date.now()): Promise<void> {
+  const objectDirectories: string[] = [];
   async function walk(directory: string): Promise<void> {
     let entries;
     try {
@@ -231,22 +416,37 @@ export async function pruneSnapshots(snapshotRoot: string, now = Date.now()): Pr
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const path = join(directory, entry.name);
+      if (entry.name === "objects") {
+        objectDirectories.push(path);
+        continue;
+      }
       if (!entry.name.startsWith("step-")) {
         await walk(path);
         continue;
       }
+      let contents: string;
       try {
-        const manifest = JSON.parse(await readFile(join(path, "manifest.json"), "utf8")) as FileSnapshot;
-        if (now - manifest.createdAt > RETENTION_MS) await rm(path, { recursive: true });
+        contents = await readFile(join(path, "manifest.json"), "utf8");
       } catch (error) {
-        const stat = await lstat(path);
-        if (now - stat.mtimeMs > RETENTION_MS) await rm(path, { recursive: true });
-        else if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          const stat = await lstat(path);
+          if (now - stat.mtimeMs > RETENTION_MS) await rm(path, { recursive: true });
+          continue;
+        }
+        throw error;
+      }
+      try {
+        const manifest = JSON.parse(contents) as Partial<FileSnapshot>;
+        if (typeof manifest.createdAt !== "number") throw new Error("Invalid createdAt");
+        if (now - manifest.createdAt > RETENTION_MS) await rm(path, { recursive: true });
+      } catch {
+        await rm(path, { recursive: true, force: true });
       }
     }
   }
 
   await walk(snapshotRoot);
+  for (const objects of objectDirectories) await pruneObjects(objects);
 }
 
 async function prepareDestination(root: string, name: string): Promise<string> {
@@ -269,10 +469,7 @@ async function prepareDestination(root: string, name: string): Promise<string> {
   return destination;
 }
 
-export async function rewindSnapshot(snapshot: FileSnapshot, projectRoot: string): Promise<FileChange[]> {
-  if (resolve(projectRoot) !== snapshot.root) throw new Error("Snapshot belongs to a different project");
-  const current = await scanProject(snapshot.root);
-  const changes = planChanges(snapshot, current);
+async function applySnapshot(snapshot: FileSnapshot, changes: FileChange[]): Promise<void> {
   for (const change of changes) {
     if (change.kind === "delete") await rm(join(snapshot.root, change.path), { force: true });
   }
@@ -284,9 +481,34 @@ export async function rewindSnapshot(snapshot: FileSnapshot, projectRoot: string
     if (record.kind === "symlink") {
       await symlink(record.target, destination);
     } else {
-      await copyFile(join(snapshot.directory, "files", name), destination);
+      await copyStoredFile(snapshot, name, record, destination);
       await chmod(destination, record.mode);
     }
   }
-  return changes;
+}
+
+export async function rewindSnapshot(snapshot: FileSnapshot, projectRoot: string): Promise<FileChange[]> {
+  if (resolve(projectRoot) !== snapshot.root) throw new Error("Snapshot belongs to a different project");
+  const rollbackRoot = await mkdtemp(join(tmpdir(), "backstep-rewind-"));
+  try {
+    const rollback = await captureSnapshot(snapshot.root, rollbackRoot);
+    const current = await scanProject(snapshot.root);
+    const changes = planChanges(snapshot, current);
+    try {
+      await applySnapshot(snapshot, changes);
+    } catch (error) {
+      try {
+        await applySnapshot(rollback, planChanges(rollback, await scanProject(snapshot.root)));
+      } catch (rollbackError) {
+        throw new AggregateError(
+          [error, rollbackError],
+          `Backstep could not rewind project files (${String(error)}); restoring the current files also failed (${String(rollbackError)})`,
+        );
+      }
+      throw error;
+    }
+    return changes;
+  } finally {
+    await rm(rollbackRoot, { recursive: true, force: true });
+  }
 }
