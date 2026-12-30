@@ -17,6 +17,19 @@ import {
 
 const exec = promisify(execFile);
 
+async function waitForDirectoryEntry(directory: string, prefix: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    try {
+      if ((await readdir(directory)).some((name) => name.startsWith(prefix))) return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  throw new Error(`Timed out waiting for ${prefix} entries in ${directory}`);
+}
+
 test("a Rewind restores deleted, overwritten and new files, including ignored files", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "backstep-snapshot-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -107,6 +120,29 @@ test("a currently unreadable file is skipped while other files are rewound", asy
 
   assert.equal(await readFile(join(project, "a.txt"), "utf8"), "before a\n");
   assert.equal(await readFile(join(project, "secret.txt"), "utf8"), "user's later secret\n");
+});
+
+test("files under a directory that was unreadable at snapshot time are never deleted", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-unreadable-parent-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const locked = join(project, "locked");
+  await mkdir(locked, { recursive: true });
+  await writeFile(join(locked, "file.txt"), "before\n");
+  await chmod(locked, 0o000);
+
+  const snapshot = await captureSnapshot(project, join(directory, "snapshots"));
+  await chmod(locked, 0o700);
+  await writeFile(join(locked, "file.txt"), "user's later edit\n");
+  await writeFile(join(locked, "new.txt"), "new file\n");
+
+  assert.deepEqual(await previewSnapshot(snapshot, project), [
+    { path: "locked", kind: "skipped", reason: "unreadable" },
+  ]);
+  await rewindSnapshot(snapshot, project);
+
+  assert.equal(await readFile(join(locked, "file.txt"), "utf8"), "user's later edit\n");
+  assert.equal(await readFile(join(locked, "new.txt"), "utf8"), "new file\n");
 });
 
 test("POSIX filenames containing backslashes stay inside the project", async (t) => {
@@ -462,6 +498,31 @@ test("an interrupted capture can be retried for the same Step", async (t) => {
   await rewindSnapshot(retried, project);
 
   assert.equal(await readFile(join(project, "file.txt"), "utf8"), "current\n");
+});
+
+test("pruning during a capture keeps the objects being written", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-concurrent-prune-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  await mkdir(project);
+  for (let index = 0; index < 10_000; index++) {
+    await writeFile(join(project, `file-${index}.txt`), `content-${index}\n`);
+  }
+
+  const capturing = captureSnapshot(project, snapshots, "step-one");
+  const objects = join(snapshots, "objects");
+  await waitForDirectoryEntry(objects, ".object-");
+
+  await pruneSnapshots(snapshots);
+  const snapshot = await capturing;
+  const stored = await readdir(objects);
+
+  assert.equal(stored.length, 10_000);
+  assert.equal(stored.some((name) => name.startsWith(".object-")), false);
+  await writeFile(join(project, "file-0.txt"), "later\n");
+  await rewindSnapshot(snapshot, project);
+  assert.equal(await readFile(join(project, "file-0.txt"), "utf8"), "content-0\n");
 });
 
 test("a damaged shared object is never restored over the user's current file", async (t) => {

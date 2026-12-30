@@ -7,6 +7,9 @@ const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_FILES = 20_000;
 const MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const CAPTURE_LOCK = ".capture.lock";
+const CAPTURE_LOCK_STALE_MS = 60_000;
+const CAPTURE_LOCK_WAIT_MS = 5 * 60_000;
 const DEPENDENCY_DIRECTORIES = new Set([
   "node_modules", "bower_components", "vendor", ".venv", "venv", ".tox",
   ".yarn", ".pnpm-store", "__pycache__",
@@ -39,6 +42,10 @@ export class InvalidSnapshotError extends Error {
     super(`Backstep snapshot record is damaged: ${detail}`);
     this.name = "InvalidSnapshotError";
   }
+}
+
+interface CaptureLock {
+  release(): Promise<void>;
 }
 
 interface SkippedPath {
@@ -84,6 +91,79 @@ interface ScanResult {
 
 function isUnavailablePathError(error: unknown): boolean {
   return ["EACCES", "EPERM", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "");
+}
+
+function isProcessRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function removeStaleCaptureLock(lockPath: string): Promise<boolean> {
+  let stat;
+  try {
+    stat = await lstat(lockPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw error;
+  }
+  let owner: { pid?: unknown } | undefined;
+  try {
+    owner = JSON.parse(await readFile(join(lockPath, "owner.json"), "utf8")) as { pid?: unknown };
+  } catch {
+    owner = undefined;
+  }
+  if (typeof owner?.pid === "number" && isProcessRunning(owner.pid)) return false;
+  if (!owner && Date.now() - stat.mtimeMs < CAPTURE_LOCK_STALE_MS) return false;
+  await rm(lockPath, { recursive: true, force: true });
+  return true;
+}
+
+async function tryAcquireCaptureLock(directory: string): Promise<CaptureLock | undefined> {
+  const lockPath = join(directory, CAPTURE_LOCK);
+  const token = randomUUID();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await mkdir(lockPath, { mode: 0o700 });
+      try {
+        await writeFile(join(lockPath, "owner.json"), JSON.stringify({ pid: process.pid, token }), {
+          mode: 0o600,
+          flag: "wx",
+        });
+      } catch (error) {
+        await rm(lockPath, { recursive: true, force: true });
+        throw error;
+      }
+      return {
+        release: async () => {
+          try {
+            const current = JSON.parse(await readFile(join(lockPath, "owner.json"), "utf8")) as { token?: string };
+            if (current.token === token) await rm(lockPath, { recursive: true, force: true });
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+        },
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (!await removeStaleCaptureLock(lockPath)) return undefined;
+    }
+  }
+  return undefined;
+}
+
+async function acquireCaptureLock(directory: string): Promise<CaptureLock> {
+  const deadline = Date.now() + CAPTURE_LOCK_WAIT_MS;
+  while (Date.now() < deadline) {
+    const lock = await tryAcquireCaptureLock(directory);
+    if (lock) return lock;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("Backstep timed out waiting for another snapshot capture to finish");
 }
 
 async function scanProject(root: string): Promise<ScanResult> {
@@ -170,6 +250,16 @@ function sameFile(left: FileRecord | undefined, right: FileRecord | undefined): 
   if (left.kind === "symlink" && right.kind === "symlink") return left.target === right.target;
   return left.kind === "file" && right.kind === "file"
     && left.hash === right.hash && left.mode === right.mode;
+}
+
+function isCoveredBySkippedPath(skipped: Record<string, SkippedPath>, name: string): boolean {
+  let current = name;
+  while (true) {
+    if (skipped[current]) return true;
+    const separator = current.lastIndexOf("/");
+    if (separator === -1) return false;
+    current = current.slice(0, separator);
+  }
 }
 
 function storedObject(snapshot: FileSnapshot, record: RegularFileRecord): string {
@@ -312,6 +402,15 @@ export async function captureSnapshot(projectRoot: string, snapshotRoot: string,
   const root = resolve(projectRoot);
   await mkdir(snapshotRoot, { recursive: true, mode: 0o700 });
   await chmod(snapshotRoot, 0o700);
+  const lock = await acquireCaptureLock(snapshotRoot);
+  try {
+    return await captureSnapshotUnlocked(root, snapshotRoot, key);
+  } finally {
+    await lock.release();
+  }
+}
+
+async function captureSnapshotUnlocked(root: string, snapshotRoot: string, key?: string): Promise<FileSnapshot> {
   if (key) {
     try {
       return await loadSnapshot(snapshotRoot, key, root);
@@ -378,7 +477,9 @@ function planChanges(snapshot: FileSnapshot, current: ScanResult): FileChange[] 
     }
   }
   for (const name of Object.keys(current.files)) {
-    if (!snapshot.files[name] && !snapshot.skipped[name]) changes.push({ path: name, kind: "delete" });
+    if (!snapshot.files[name] && !isCoveredBySkippedPath(snapshot.skipped, name)) {
+      changes.push({ path: name, kind: "delete" });
+    }
   }
   for (const [name, before] of Object.entries(snapshot.skipped)) {
     changes.push({ path: name, kind: "skipped", reason: current.skipped[name]?.reason ?? before.reason });
@@ -439,49 +540,55 @@ async function pruneObjects(objects: string): Promise<void> {
 }
 
 export async function pruneSnapshots(snapshotRoot: string, now = Date.now()): Promise<void> {
-  const objectDirectories: string[] = [];
   async function walk(directory: string): Promise<void> {
-    let entries;
+    const lock = await tryAcquireCaptureLock(directory);
+    if (!lock) return;
     try {
-      entries = await readdir(directory, { withFileTypes: true });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const path = join(directory, entry.name);
-      if (entry.name === "objects") {
-        objectDirectories.push(path);
-        continue;
-      }
-      if (!entry.name.startsWith("step-")) {
-        await walk(path);
-        continue;
-      }
-      let contents: string;
+      let entries;
       try {
-        contents = await readFile(join(path, "manifest.json"), "utf8");
+        entries = await readdir(directory, { withFileTypes: true });
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-          const stat = await lstat(path);
-          if (now - stat.mtimeMs > RETENTION_MS) await rm(path, { recursive: true });
-          continue;
-        }
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
         throw error;
       }
-      try {
-        const manifest = JSON.parse(contents) as Partial<FileSnapshot>;
-        if (typeof manifest.createdAt !== "number") throw new Error("Invalid createdAt");
-        if (now - manifest.createdAt > RETENTION_MS) await rm(path, { recursive: true });
-      } catch {
-        await rm(path, { recursive: true, force: true });
+      const objectDirectories: string[] = [];
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name === CAPTURE_LOCK) continue;
+        const path = join(directory, entry.name);
+        if (entry.name === "objects") {
+          objectDirectories.push(path);
+          continue;
+        }
+        if (!entry.name.startsWith("step-")) {
+          await walk(path);
+          continue;
+        }
+        let contents: string;
+        try {
+          contents = await readFile(join(path, "manifest.json"), "utf8");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+            const stat = await lstat(path);
+            if (now - stat.mtimeMs > RETENTION_MS) await rm(path, { recursive: true });
+            continue;
+          }
+          throw error;
+        }
+        try {
+          const manifest = JSON.parse(contents) as Partial<FileSnapshot>;
+          if (typeof manifest.createdAt !== "number") throw new Error("Invalid createdAt");
+          if (now - manifest.createdAt > RETENTION_MS) await rm(path, { recursive: true });
+        } catch {
+          await rm(path, { recursive: true, force: true });
+        }
       }
+      for (const objects of objectDirectories) await pruneObjects(objects);
+    } finally {
+      await lock.release();
     }
   }
 
   await walk(snapshotRoot);
-  for (const objects of objectDirectories) await pruneObjects(objects);
 }
 
 async function prepareDestination(root: string, name: string): Promise<string> {
