@@ -1,4 +1,5 @@
-import type { ExtensionAPI, ExtensionContext, SessionEntry, ToolCall } from "@step-harness/coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@step-harness/coding-agent";
+import { diagnose, type Candidate } from "./diagnosis.js";
 import {
   captureSnapshot,
   InvalidSnapshotError,
@@ -14,14 +15,12 @@ import {
   type FileSnapshot,
   type SkipReason,
 } from "./snapshots.js";
+import { collectSteps, type Step } from "./steps.js";
 
-const HINT = "Backstep rewound the conversation and project files to just before the Step you chose. Continue from here without repeating the dropped work.";
+const REWIND_NOTICE = "Backstep put the conversation and project files back.";
 
-interface Step {
-  parentId: string;
-  label: string;
-  command: boolean;
-  snapshot?: FileSnapshot;
+interface SelectableStep extends Step {
+  snapshot: FileSnapshot;
 }
 
 function assistantParent(entries: SessionEntry[]): string | undefined {
@@ -30,10 +29,6 @@ function assistantParent(entries: SessionEntry[]): string | undefined {
     if (entry.type === "message" && entry.message?.role === "assistant") return entry.parentId ?? undefined;
   }
   return undefined;
-}
-
-function isCommandTool(toolName: string): boolean {
-  return toolName === "run_command" || toolName === "bash" || toolName === "powershell";
 }
 
 function describeChange(change: FileChange): string {
@@ -81,40 +76,9 @@ function skippedNotice(changes: FileChange[]): string | undefined {
   return `Skipped paths were not restored: ${details.join(", ")}${more}.`;
 }
 
-function toolSummary(toolCall: ToolCall): string {
-  const args = toolCall.arguments;
-  const value = typeof args.command === "string"
-    ? args.command
-    : typeof args.path === "string"
-      ? args.path
-      : JSON.stringify(args);
-  const summary = value.replace(/\s+/g, " ").trim();
-  return summary.length > 70 ? `${summary.slice(0, 67)}...` : summary;
-}
-
 function snapshotLimitMessage(error: SnapshotLimitError): string {
   const limit = error.limit === "files" ? "20,000-file" : "1 GB";
   return `Backstep snapshot limit: the project exceeds the ${limit} limit. File snapshots are unavailable until the project is smaller.`;
-}
-
-function collectSteps(entries: SessionEntry[]): Step[] {
-  const steps: Step[] = [];
-
-  for (const entry of entries) {
-    if (entry.type !== "message" || entry.message?.role !== "assistant") continue;
-    const message = entry.message;
-    const toolCalls = message.content.filter((part): part is ToolCall => part.type === "toolCall");
-    for (const toolCall of toolCalls) {
-      if (!entry.parentId) continue;
-      steps.push({
-        parentId: entry.parentId,
-        label: `Step ${steps.length + 1}: ${toolCall.name} — ${toolSummary(toolCall)}`,
-        command: isCommandTool(toolCall.name),
-      });
-    }
-  }
-
-  return steps;
 }
 
 export default function backstep(pi: ExtensionAPI): void {
@@ -189,20 +153,37 @@ export default function backstep(pi: ExtensionAPI): void {
           unavailable++;
         }
       }
-      const available = steps.filter((step) => step.snapshot);
+      const available = steps.filter((step): step is SelectableStep => Boolean(step.snapshot));
       if (available.length === 0) {
         ctx.ui.notify("Backstep found no Step with a file snapshot. Nothing changed.", "warning");
         return;
       }
 
-      const selected = await ctx.ui.select("Go back to which Step?", available.map((step) => step.label));
-      if (selected === undefined) {
+      const diagnosis = await diagnose(ctx, available);
+      if (diagnosis.kind === "error") {
+        ctx.ui.notify(diagnosis.message, diagnosis.severity);
+        return;
+      }
+
+      const candidateLabel = (candidate: Candidate): string =>
+        `${candidate.step.label}\nQuote: ${candidate.quote}\nReason: ${candidate.reason}`;
+      const carryOn = diagnosis.verdict === "continue"
+        ? [`Carry on with this Hint: ${diagnosis.candidates[0].hint}`]
+        : [];
+      const options = [...carryOn, ...diagnosis.candidates.map(candidateLabel), "Cancel"];
+      const selected = await ctx.ui.select(
+        diagnosis.verdict === "continue" ? "Carry on or go back to a Step?" : "Go back to which Step?",
+        options,
+      );
+      if (selected === undefined || selected === "Cancel") {
         ctx.ui.notify("Backstep cancelled. Nothing changed.", "info");
         return;
       }
 
-      const step = available.find((candidate) => candidate.label === selected);
-      if (!step?.snapshot) return;
+      if (carryOn.length > 0 && selected === options[0]) return;
+      const candidate = diagnosis.candidates.find((item) => candidateLabel(item) === selected);
+      if (!candidate) return;
+      const step = candidate.step as SelectableStep;
       let changes: FileChange[];
       try {
         changes = await previewSnapshot(step.snapshot, ctx.cwd);
@@ -258,7 +239,7 @@ export default function backstep(pi: ExtensionAPI): void {
       if (unavailable > 0) {
         ctx.ui.notify(`${unavailable} Step${unavailable === 1 ? "" : "s"} without a file snapshot could not be chosen.`, "warning");
       }
-      pi.sendUserMessage(HINT);
+      pi.sendUserMessage(`${REWIND_NOTICE}\n${candidate.hint}`);
     },
   });
 }

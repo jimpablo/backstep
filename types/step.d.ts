@@ -22,6 +22,7 @@ declare module "@step-harness/coding-agent" {
     content: Array<TextContent | { type: "thinking"; thinking: string } | ToolCall>;
     timestamp: number;
     stopReason: string;
+    errorMessage?: string;
     [key: string]: unknown;
   }
 
@@ -61,6 +62,8 @@ declare module "@step-harness/coding-agent" {
     isIdle(): boolean;
     sessionManager: SessionManager;
     ui: ExtensionUIContext;
+    model?: AvailableModel;
+    modelRegistry: ModelRegistry;
   }
 
   export interface ExtensionCommandContext extends ExtensionContext {
@@ -75,6 +78,25 @@ declare module "@step-harness/coding-agent" {
     cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
     contextWindow: number;
     maxTokens: number;
+  }
+
+  export interface AvailableModel extends ProviderModel {
+    provider: string;
+  }
+
+  export interface CompletionResponse {
+    content: Array<TextContent | { type: string; [key: string]: unknown }>;
+    stopReason: string;
+    errorMessage?: string;
+  }
+
+  export interface ModelRegistry {
+    getAvailable(): AvailableModel[];
+    complete(
+      model: AvailableModel,
+      options: { systemPrompt?: string; messages: UserMessage[] },
+      request: { signal: AbortSignal },
+    ): Promise<CompletionResponse>;
   }
 
   export interface ExtensionAPI {

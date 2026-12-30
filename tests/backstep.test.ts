@@ -1,12 +1,27 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { mkdir, readFile, readdir, rm, stat, truncate, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { ScriptedModelServer } from "./model-server.js";
-import { RpcClient, type RpcFrame } from "./rpc-client.js";
+import { confirmSelection, startBackstep } from "./backstep-harness.js";
+import type { ScriptedReply } from "./model-server.js";
 
 const root = resolve(import.meta.dirname, "..");
+const HINT = "Backstep rewound the conversation and project files. Continue without repeating the dropped work.";
+
+function diagnosis(candidates: Array<{ step: number; quote: string }>): ScriptedReply {
+  return {
+    type: "text",
+    text: JSON.stringify({
+      verdict: "rewind",
+      candidates: candidates.map((candidate) => ({
+        ...candidate,
+        reason: `Step ${candidate.step} caused the problem.`,
+        hint: HINT,
+      })),
+    }),
+  };
+}
 
 async function readOptionalFile(path: string): Promise<Buffer | null> {
   try {
@@ -15,68 +30,6 @@ async function readOptionalFile(path: string): Promise<Buffer | null> {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
-}
-
-async function startBackstep(
-  t: test.TestContext,
-  replies: Parameters<ScriptedModelServer["enqueue"]>,
-  extraExtensions: string[] = [],
-  prepare?: (project: string) => Promise<void>,
-) {
-  const directory = await mkdtemp(join(tmpdir(), "backstep-test-"));
-  const project = join(directory, "project");
-  const home = join(directory, "home");
-  const sessions = join(directory, "sessions");
-  await Promise.all([
-    mkdir(project),
-    mkdir(join(home, ".stepcode"), { recursive: true }),
-  ]);
-  await prepare?.(project);
-  const model = new ScriptedModelServer();
-  await model.start();
-  model.enqueue(...replies);
-
-  const client = new RpcClient([
-    "--mode", "rpc",
-    "--no-extensions",
-    "--no-skills",
-    "--no-prompt-templates",
-    "--no-themes",
-    "--no-context-files",
-    "--no-update-check",
-    "--tools", "read,run_command,bash,edit,write",
-    "--approve",
-    "--provider", "scripted",
-    "--model", "scripted/scripted",
-    "--session-dir", sessions,
-    "--extension", join(root, "tests/fixtures/provider.ts"),
-    "--extension", join(root, "extensions/backstep/index.ts"),
-    ...extraExtensions.flatMap((extension) => ["--extension", extension]),
-    "--cwd", project,
-  ], {
-    HOME: home,
-    STEP_CODING_AGENT_DIR: join(home, ".stepcode", "agent"),
-    BACKSTEP_TEST_MODEL_URL: model.url(),
-    // Prevent fresh test homes from downloading the bundled steppage plugin.
-    STEPCODE_STEPPAGE_INSTALLER_URL: "http://127.0.0.1:9/disabled",
-  });
-
-  t.after(async () => {
-    await client.close();
-    await model.stop();
-    await rm(directory, { recursive: true, force: true });
-  });
-
-  const commands = await client.command("get_commands");
-  assert.equal(commands.success, true);
-  await client.command("set_auto_compaction", { enabled: false });
-  await client.command("set_auto_retry", { enabled: false });
-  return { client, model, home, project };
-}
-
-async function confirmSelection(client: RpcClient, selection: RpcFrame): Promise<void> {
-  const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
-  client.respondUi(confirmation, { confirmed: true });
 }
 
 test("RPC tests leave the real Step Code config unchanged", async (t) => {
@@ -93,6 +46,7 @@ test("choosing the first Step keeps the user's original request", async (t) => {
   const { client, model } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf first" } },
     { type: "text", text: "Original branch finished" },
+    diagnosis([{ step: 1, quote: "printf first" }]),
     { type: "text", text: "Rewound branch continued" },
   ]);
 
@@ -105,8 +59,8 @@ test("choosing the first Step keeps the user's original request", async (t) => {
   await confirmSelection(client, selection);
   await client.settledAfter(client.frames.indexOf(selection));
 
-  assert.equal(model.requests.length, 3);
-  const rewoundRequest = JSON.stringify(model.requests[2].messages);
+  assert.equal(model.requests.length, 4);
+  const rewoundRequest = JSON.stringify(model.requests[3].messages);
   assert.match(rewoundRequest, /Please inspect the project\./);
   assert.match(rewoundRequest, /Backstep rewound/);
   assert.doesNotMatch(rewoundRequest, /printf first/);
@@ -120,6 +74,10 @@ test("parallel tool calls from one message are rewound together", async (t) => {
       { name: "bash", arguments: { command: "printf second" } },
     ] },
     { type: "text", text: "Original branch finished" },
+    diagnosis([
+      { step: 1, quote: "printf first" },
+      { step: 2, quote: "printf second" },
+    ]),
     { type: "text", text: "Rewound branch continued" },
   ]);
 
@@ -128,13 +86,13 @@ test("parallel tool calls from one message are rewound together", async (t) => {
   const beforeCommand = client.frames.length - 1;
   client.send("prompt", { message: "/backstep" });
   const selection = await client.nextUi("select", beforeCommand);
-  assert.equal(selection.options!.length, 2);
+  assert.equal(selection.options!.length, 3);
   client.respondUi(selection, { value: selection.options![1] });
   await confirmSelection(client, selection);
   await client.settledAfter(client.frames.indexOf(selection));
 
-  assert.equal(model.requests.length, 3);
-  const rewoundRequest = JSON.stringify(model.requests[2].messages);
+  assert.equal(model.requests.length, 4);
+  const rewoundRequest = JSON.stringify(model.requests[3].messages);
   assert.match(rewoundRequest, /Please inspect the project\./);
   assert.match(rewoundRequest, /Backstep rewound/);
   assert.doesNotMatch(rewoundRequest, /printf first/);
@@ -147,6 +105,7 @@ test("Backstep recovers a Stuck Conversation", async (t) => {
     { type: "tool", name: "bash", arguments: { command: "printf image" } },
     { type: "text", text: "I read the image" },
     { type: "invalid" },
+    diagnosis([{ step: 1, quote: "printf image" }]),
     { type: "text", text: "Recovered branch continued" },
   ]);
 
@@ -164,8 +123,8 @@ test("Backstep recovers a Stuck Conversation", async (t) => {
   await confirmSelection(client, selection);
   await client.settledAfter(client.frames.indexOf(selection));
 
-  assert.equal(model.requests.length, 4);
-  const recoveredRequest = JSON.stringify(model.requests[3].messages);
+  assert.equal(model.requests.length, 5);
+  const recoveredRequest = JSON.stringify(model.requests[4].messages);
   assert.match(recoveredRequest, /Read the image\./);
   assert.match(recoveredRequest, /Backstep rewound/);
   assert.doesNotMatch(recoveredRequest, /I read the image/);
@@ -176,6 +135,7 @@ test("cancelled tree navigation does not send the Hint or continue", async (t) =
   const { client, model } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf first" } },
     { type: "text", text: "Original branch finished" },
+    diagnosis([{ step: 1, quote: "printf first" }]),
     { type: "text", text: "Unexpected continuation" },
   ], [join(root, "tests/fixtures/cancel-navigation.ts")]);
   await client.command("prompt", { message: "Please inspect the project." });
@@ -201,13 +161,14 @@ test("cancelled tree navigation does not send the Hint or continue", async (t) =
   const treeAfter = await client.command("get_tree");
   assert.deepEqual(messagesAfter.data, messagesBefore.data);
   assert.equal(treeAfter.data!.leafId, treeBefore.data!.leafId);
-  assert.equal(model.requests.length, 2);
+  assert.equal(model.requests.length, 3);
 });
 
 test("a cancelled conversation restoration is reported after a file failure", async (t) => {
   const { client, home, project } = await startBackstep(t, [
     { type: "tool", name: "run_command", arguments: { command: "printf after > file.txt" } },
     { type: "text", text: "Original branch finished" },
+    diagnosis([{ step: 1, quote: "printf after > file.txt" }]),
   ], [join(root, "tests/fixtures/cancel-second-navigation.ts")], async (directory) => {
     await writeFile(join(directory, "file.txt"), "before\n");
   });
@@ -240,6 +201,7 @@ test("cancelling the selection changes nothing", async (t) => {
   const { client, model } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf first" } },
     { type: "text", text: "Original branch finished" },
+    diagnosis([{ step: 1, quote: "printf first" }]),
   ]);
   await client.command("prompt", { message: "Please inspect the project." });
   await client.settledAfter(-1);
@@ -260,7 +222,7 @@ test("cancelling the selection changes nothing", async (t) => {
   const treeAfter = await client.command("get_tree");
   assert.deepEqual(messagesAfter.data, messagesBefore.data);
   assert.equal(treeAfter.data!.leafId, treeBefore.data!.leafId);
-  assert.equal(model.requests.length, 2);
+  assert.equal(model.requests.length, 3);
 });
 
 test("a busy agent gets a notice and nothing changes", async (t) => {
@@ -306,6 +268,7 @@ test("a chosen Step previews and restores files, including files ignored by Git"
       command: "rm deleted.txt; printf after > changed.txt; printf new > created.txt; printf ignored-after > ignored.txt; printf dependency-after > node_modules/dependency.js",
     } },
     { type: "text", text: "Original branch finished" },
+    diagnosis([{ step: 1, quote: "rm deleted.txt" }]),
     { type: "text", text: "Rewound branch continued" },
   ], [], async (directory) => {
     await writeFile(join(directory, ".gitignore"), "ignored.txt\n");
@@ -323,7 +286,7 @@ test("a chosen Step previews and restores files, including files ignored by Git"
   const beforeCommand = client.frames.length - 1;
   client.send("prompt", { message: "/backstep" });
   const selection = await client.nextUi("select", beforeCommand);
-  assert.equal(selection.options!.length, 1);
+  assert.equal(selection.options!.length, 2);
   client.respondUi(selection, { value: selection.options![0] });
   const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
   assert.match(confirmation.message!, /deleted\.txt/);
@@ -350,6 +313,7 @@ test("the confirmation caps file changes and groups skipped paths", async (t) =>
       command: "for i in $(seq 0 24); do printf after > file-$i.txt; done; printf dependency-after > node_modules/dependency.js",
     } },
     { type: "text", text: "Original branch finished" },
+    diagnosis([{ step: 1, quote: "for i in $(seq 0 24)" }]),
   ], [], async (project) => {
     for (let index = 0; index < 25; index++) {
       await writeFile(join(project, `file-${index}.txt`), "before\n");
@@ -384,6 +348,7 @@ test("a skipped-path conflict stops before confirmation and explains why", async
       command: "rm file.txt; mkdir -p file.txt/.git; printf 'ref: refs/heads/keep\\n' > file.txt/.git/HEAD",
     } },
     { type: "text", text: "Original branch finished" },
+    diagnosis([{ step: 1, quote: "rm file.txt" }]),
   ], [], async (directory) => {
     await writeFile(join(directory, "file.txt"), "before\n");
   });
@@ -437,6 +402,7 @@ test("a project that grows past the scan limit gets a notice instead of an exten
   const { client, project } = await startBackstep(t, [
     { type: "tool", name: "run_command", arguments: { command: "printf first" } },
     { type: "text", text: "Original branch finished" },
+    diagnosis([{ step: 1, quote: "printf first" }]),
   ]);
   await client.command("prompt", { message: "Inspect the project." });
   await client.settledAfter(-1);
@@ -468,6 +434,7 @@ test("a Step without a snapshot cannot be chosen", async (t) => {
     { type: "tool", name: "bash", arguments: { command: "printf first" } },
     { type: "tool", name: "bash", arguments: { command: "printf second" } },
     { type: "text", text: "Original branch finished" },
+    diagnosis([{ step: 2, quote: "printf second" }]),
     { type: "text", text: "Rewound branch continued" },
   ]);
   await client.command("prompt", { message: "Please inspect the project." });
@@ -487,7 +454,7 @@ test("a Step without a snapshot cannot be chosen", async (t) => {
   const beforeCommand = client.frames.length - 1;
   client.send("prompt", { message: "/backstep" });
   const selection = await client.nextUi("select", beforeCommand);
-  assert.equal(selection.options!.length, 1);
+  assert.equal(selection.options!.length, 2);
   assert.match(selection.options![0], /Step 2/);
   client.respondUi(selection, { cancelled: true });
 });
@@ -497,6 +464,7 @@ test("a damaged snapshot record does not hide the other Steps", async (t) => {
     { type: "tool", name: "bash", arguments: { command: "printf first" } },
     { type: "tool", name: "bash", arguments: { command: "printf second" } },
     { type: "text", text: "Original branch finished" },
+    diagnosis([{ step: 2, quote: "printf second" }]),
   ]);
   await client.command("prompt", { message: "Please inspect the project." });
   await client.settledAfter(-1);
@@ -514,7 +482,7 @@ test("a damaged snapshot record does not hide the other Steps", async (t) => {
   const beforeCommand = client.frames.length - 1;
   client.send("prompt", { message: "/backstep" });
   const selection = await client.nextUi("select", beforeCommand);
-  assert.equal(selection.options!.length, 1);
+  assert.equal(selection.options!.length, 2);
   assert.match(selection.options![0], /Step 2/);
   assert.equal(client.frames.some((frame) => frame.type === "extension_error"), false);
   client.respondUi(selection, { cancelled: true });
@@ -526,6 +494,7 @@ for (const toolName of ["bash", "run_command"]) {
       { type: "tool", name: "read", arguments: { path: "file.txt" } },
       { type: "tool", name: toolName, arguments: { command: "printf outside" } },
       { type: "text", text: "Original branch finished" },
+      diagnosis([{ step: 1, quote: "file.txt" }]),
     ], [], async (project) => {
       await writeFile(join(project, "file.txt"), "contents\n");
     });
@@ -548,6 +517,10 @@ test("a chosen Step rewinds the next request and keeps the dropped work as a bra
     { type: "tool", name: "bash", arguments: { command: "printf first" } },
     { type: "tool", name: "bash", arguments: { command: "printf second" } },
     { type: "text", text: "Original branch finished" },
+    diagnosis([
+      { step: 1, quote: "printf first" },
+      { step: 2, quote: "printf second" },
+    ]),
     { type: "text", text: "Rewound branch continued" },
   ]);
 
@@ -562,15 +535,15 @@ test("a chosen Step rewinds the next request and keeps the dropped work as a bra
   client.send("prompt", { message: "/backstep" });
   const selection = await client.nextUi("select", beforeCommand);
   const options = selection.options!;
-  assert.equal(options.length, 2);
+  assert.equal(options.length, 3);
   assert.match(options[0], /Step 1.*bash.*printf first/);
   assert.match(options[1], /Step 2.*bash.*printf second/);
   client.respondUi(selection, { value: options[1] });
   await confirmSelection(client, selection);
   await client.settledAfter(client.frames.indexOf(selection));
 
-  assert.equal(model.requests.length, 4);
-  const rewoundRequest = JSON.stringify(model.requests[3].messages);
+  assert.equal(model.requests.length, 5);
+  const rewoundRequest = JSON.stringify(model.requests[4].messages);
   assert.match(rewoundRequest, /Please inspect the project\./);
   assert.match(rewoundRequest, /printf first/);
   assert.match(rewoundRequest, /Backstep rewound/);

@@ -5,6 +5,7 @@ export type ScriptedReply =
   | { type: "text"; text: string; delayMs?: number }
   | { type: "tool"; name: string; arguments: Record<string, unknown> }
   | { type: "tools"; calls: Array<{ name: string; arguments: Record<string, unknown> }> }
+  | { type: "error"; status: number; message: string; errorType?: string; code?: string }
   | { type: "invalid" };
 
 interface Chunk {
@@ -64,6 +65,17 @@ export class ScriptedModelServer {
             message: "Malformed image in conversation",
             type: "invalid_request_error",
             code: "invalid_image",
+          },
+        }));
+        return;
+      }
+      if (reply.type === "error") {
+        response.writeHead(reply.status, { "content-type": "application/json" });
+        response.end(JSON.stringify({
+          error: {
+            message: reply.message,
+            type: reply.errorType ?? "server_error",
+            code: reply.code,
           },
         }));
         return;
