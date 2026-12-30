@@ -39,6 +39,8 @@ declare module "@step-harness/coding-agent" {
     id: string;
     parentId: string | null;
     type: string;
+    customType?: string;
+    data?: unknown;
     message?: UserMessage | AssistantMessage | ToolResultMessage;
     [key: string]: unknown;
   }
@@ -46,14 +48,18 @@ declare module "@step-harness/coding-agent" {
   export interface SessionManager {
     getEntries(): SessionEntry[];
     getBranch(): SessionEntry[];
+    getLeafId(): string | undefined;
+    getSessionId(): string;
   }
 
   export interface ExtensionUIContext {
     select(title: string, options: string[]): Promise<string | undefined>;
+    confirm(title: string, message: string): Promise<boolean>;
     notify(message: string, type?: "info" | "warning" | "error"): void;
   }
 
   export interface ExtensionContext {
+    cwd: string;
     isIdle(): boolean;
     sessionManager: SessionManager;
     ui: ExtensionUIContext;
@@ -76,6 +82,12 @@ declare module "@step-harness/coding-agent" {
   export interface ExtensionAPI {
     sendUserMessage(message: string): void;
     on(event: "session_before_tree", handler: () => Promise<{ cancel: true }>): void;
+    on(event: "session_start", handler: (event: { reason: string }, ctx: ExtensionContext) => void | Promise<void>): void;
+    on(event: "tool_call", handler: (event: {
+      toolCallId: string;
+      toolName: string;
+      input: Record<string, unknown>;
+    }, ctx: ExtensionContext) => void | Promise<void>): void;
     registerCommand(name: string, command: {
       description: string;
       handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> | void;
