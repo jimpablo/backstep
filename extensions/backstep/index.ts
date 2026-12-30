@@ -1,4 +1,4 @@
-import type { ExtensionAPI, SessionEntry, ToolCall } from "@step-harness/coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry, ToolCall } from "@step-harness/coding-agent";
 import {
   captureSnapshot,
   InvalidSnapshotError,
@@ -122,6 +122,12 @@ export default function backstep(pi: ExtensionAPI): void {
   const unavailableSnapshotParents = new Set<string>();
   let limitNoticeShown = false;
 
+  function notifySnapshotLimit(ctx: ExtensionContext, error: SnapshotLimitError): void {
+    if (limitNoticeShown) return;
+    limitNoticeShown = true;
+    ctx.ui.notify(snapshotLimitMessage(error), "warning");
+  }
+
   pi.on("session_start", async (_event, ctx) => {
     snapshots.clear();
     unavailableSnapshotParents.clear();
@@ -144,10 +150,9 @@ export default function backstep(pi: ExtensionAPI): void {
       ));
     } catch (error) {
       unavailableSnapshotParents.add(parentId);
-      if (error instanceof SnapshotLimitError && !limitNoticeShown) {
-        limitNoticeShown = true;
-        ctx.ui.notify(snapshotLimitMessage(error), "warning");
-      } else if (!(error instanceof SnapshotLimitError)) {
+      if (error instanceof SnapshotLimitError) {
+        notifySnapshotLimit(ctx, error);
+      } else {
         ctx.ui.notify(`Backstep could not snapshot project files: ${String(error)}`, "warning");
       }
     }
@@ -207,10 +212,7 @@ export default function backstep(pi: ExtensionAPI): void {
           return;
         }
         if (error instanceof SnapshotLimitError) {
-          if (!limitNoticeShown) {
-            limitNoticeShown = true;
-            ctx.ui.notify(snapshotLimitMessage(error), "warning");
-          }
+          notifySnapshotLimit(ctx, error);
           return;
         }
         throw error;
@@ -245,10 +247,7 @@ export default function backstep(pi: ExtensionAPI): void {
           }
         }
         if (error instanceof SnapshotLimitError) {
-          if (!limitNoticeShown) {
-            limitNoticeShown = true;
-            ctx.ui.notify(snapshotLimitMessage(error), "warning");
-          }
+          notifySnapshotLimit(ctx, error);
           return;
         }
         ctx.ui.notify(`Backstep could not rewind project files: ${String(error)}`, "error");

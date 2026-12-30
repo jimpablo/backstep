@@ -82,6 +82,10 @@ interface ScanResult {
   skipped: Record<string, SkippedPath>;
 }
 
+function isUnavailablePathError(error: unknown): boolean {
+  return ["EACCES", "EPERM", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "");
+}
+
 async function scanProject(root: string): Promise<ScanResult> {
   const files: Record<string, FileRecord> = {};
   const skipped: Record<string, SkippedPath> = {};
@@ -96,10 +100,6 @@ async function scanProject(root: string): Promise<ScanResult> {
   function countFile(size: number): void {
     fileCount++;
     totalBytes += size;
-  }
-
-  function isUnavailablePathError(error: unknown): boolean {
-    return ["EACCES", "EPERM", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "");
   }
 
   function skipUnavailablePath(name: string, error: unknown): void {
@@ -345,7 +345,7 @@ export async function captureSnapshot(projectRoot: string, snapshotRoot: string,
       try {
         await storeObject(join(root, name), join(snapshotRoot, "objects", record.hash), record.hash);
       } catch (error) {
-        if (!["EACCES", "EPERM", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+        if (!isUnavailablePathError(error)) throw error;
         snapshot.skipped[name] = { reason: "unreadable" };
         continue;
       }
