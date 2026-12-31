@@ -4,6 +4,7 @@ const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_OUTPUT_CHARS = 20_000;
 const OUTPUT_GRACE_MS = 1_000;
 const TERMINATE_GRACE_MS = 100;
+const OUTPUT_OMISSION = "\n[shortened]\n";
 
 export interface CheckResult {
   command: string;
@@ -16,6 +17,13 @@ export interface CheckResult {
 function checkTimeout(): number {
   const value = Number(process.env.BACKSTEP_CHECK_TIMEOUT_MS ?? DEFAULT_TIMEOUT_MS);
   return Number.isFinite(value) && value > 0 ? value : DEFAULT_TIMEOUT_MS;
+}
+
+function appendOutput(output: string, chunk: string): string {
+  const text = `${output}${chunk}`;
+  if (text.length <= MAX_OUTPUT_CHARS) return text;
+  const kept = Math.floor((MAX_OUTPUT_CHARS - OUTPUT_OMISSION.length) / 2);
+  return `${text.slice(0, kept)}${OUTPUT_OMISSION}${text.slice(-kept)}`;
 }
 
 function signalGroup(child: ChildProcess, signal: NodeJS.Signals): boolean {
@@ -59,7 +67,7 @@ export function runCheck(command: string, cwd: string, signal?: AbortSignal): Pr
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     const append = (chunk: string): void => {
-      if (!settled) output = `${output}${chunk}`.slice(-MAX_OUTPUT_CHARS);
+      if (!settled) output = appendOutput(output, chunk);
     };
     const finish = (exitCode: number | null): void => {
       if (settled) return;

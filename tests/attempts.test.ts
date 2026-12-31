@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, readFile, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { confirmSelection, startBackstep } from "./backstep-harness.js";
@@ -131,6 +131,28 @@ test("failing Check output keeps split UTF-8 characters intact", async (t) => {
   const request = JSON.stringify(model.requests[2].messages);
   assert.match(request, /€/);
   assert.doesNotMatch(request, /\uFFFD/);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
+});
+
+test("long Check output keeps its beginning and end", async (t) => {
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf first" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis("printf first"),
+  ]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await sendBackstep(
+    client,
+    "printf 'CHECK-'; printf 'HEAD'; head -c 25000 /dev/zero | tr '\\0' x; printf 'CHECK-'; printf 'TAIL'; exit 1",
+  );
+  const selection = await client.nextUi("select", beforeCommand);
+  const request = JSON.stringify(model.requests.at(-1)!.messages);
+  assert.match(request, /CHECK-HEAD/);
+  assert.match(request, /CHECK-TAIL/);
+  assert.match(request, /shortened/i);
   client.respondUi(selection, { cancelled: true });
   await commandDone(client, beforeCommand);
 });
@@ -334,6 +356,34 @@ test("Restore keeps a new oversized file and reports it", async (t) => {
   assert.match(notice.message!, /Check failed.*not restored/i);
   await commandDone(client, beforeCommand);
   assert.equal((await stat(join(project, "new-large.bin"))).size, 20 * 1024 * 1024 + 1);
+});
+
+test("Restore reports an unreadable file instead of claiming success", async (t) => {
+  const { client, project } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf first" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis("printf first"),
+    { type: "tool", name: "bash", arguments: { command: "touch attempt-started" } },
+    { type: "text", text: "Rewound branch finished" },
+  ], [], async (directory) => {
+    await writeFile(join(directory, "state.txt"), "before\n");
+  });
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await sendBackstep(
+    client,
+    "if [ -f attempt-started ]; then printf after > state.txt; chmod 000 state.txt; fi; exit 1",
+  );
+  const selection = await client.nextUi("select", beforeCommand);
+  client.respondUi(selection, { value: selection.options![0] });
+  const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
+  client.respondUi(confirmation, { confirmed: true });
+  const notice = await client.nextUi("notify", client.frames.indexOf(selection));
+  assert.match(notice.message!, /Check failed.*unreadable.*not restored/i);
+  await commandDone(client, beforeCommand);
+  await chmod(join(project, "state.txt"), 0o600);
+  assert.equal(await readFile(join(project, "state.txt"), "utf8"), "after");
 });
 
 test("Restore rewinds a covered file that became oversized", async (t) => {

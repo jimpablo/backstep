@@ -48,9 +48,13 @@ export async function restoreState(
   }
   try {
     const changes = await restoreSnapshot(snapshot, ctx.cwd);
-    const skipped = changes.filter((change) => change.kind === "skipped" && change.reason === "large");
-    if (skipped.length > 0) {
-      errors.push(`files over 20 MB were not restored: ${skipped.map((change) => change.path).join(", ")}`);
+    const unreadable = changes.filter((change) => change.kind === "skipped" && change.reason === "unreadable");
+    if (unreadable.length > 0) {
+      errors.push(`unreadable files were not restored: ${unreadable.map((change) => change.path).join(", ")}`);
+    }
+    const large = changes.filter((change) => change.kind === "skipped" && change.reason === "large");
+    if (large.length > 0) {
+      errors.push(`files over 20 MB were not restored: ${large.map((change) => change.path).join(", ")}`);
     }
   } catch (error) {
     errors.push(`file restoration failed: ${String(error)}`);
