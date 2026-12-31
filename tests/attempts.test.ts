@@ -59,6 +59,26 @@ async function waitForFile(path: string): Promise<void> {
   throw new Error(`Timed out waiting for ${path}`);
 }
 
+test("Check announces its command before running", async (t) => {
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf first" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis("printf first"),
+  ]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await sendBackstep(client, "printf check-started; exit 1");
+  const notice = await client.nextUi("notify", beforeCommand);
+  assert.match(notice.message!, /Running Check: printf check-started; exit 1/i);
+  const diagnosisNotice = await client.nextUi("notify", client.frames.indexOf(notice));
+  assert.match(diagnosisNotice.message!, /asking Step 5/i);
+  const selection = await client.nextUi("select", client.frames.indexOf(diagnosisNotice));
+  assert.equal(model.requests.length, 3);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
+});
+
 test("a passing Check runs before the Diagnosis and stops", async (t) => {
   const { client, model } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf first" } },
@@ -70,7 +90,9 @@ test("a passing Check runs before the Diagnosis and stops", async (t) => {
   const treeBefore = await client.command("get_tree");
 
   const beforeCommand = await sendBackstep(client, "true");
-  const notice = await client.nextUi("notify", beforeCommand);
+  const started = await client.nextUi("notify", beforeCommand);
+  assert.match(started.message!, /Running Check: true/i);
+  const notice = await client.nextUi("notify", client.frames.indexOf(started));
   assert.match(notice.message!, /Check passed/i);
   await commandDone(client, beforeCommand);
 
@@ -89,7 +111,9 @@ test("a Check uses the main process exit code without waiting for background out
 
   const started = Date.now();
   const beforeCommand = await sendBackstep(client, "sleep 6 & echo ok; exit 0");
-  const notice = await client.nextUi("notify", beforeCommand);
+  const running = await client.nextUi("notify", beforeCommand);
+  assert.match(running.message!, /Running Check: sleep 6 & echo ok; exit 0/i);
+  const notice = await client.nextUi("notify", client.frames.indexOf(running));
   assert.match(notice.message!, /Check passed/i);
   await commandDone(client, beforeCommand);
 
@@ -230,6 +254,55 @@ test("a failing Attempt restores the conversation and the user's file edits", as
   assert.equal((await client.command("get_tree")).data!.leafId, treeBefore.data!.leafId);
 });
 
+test("Restore keeps file edits made while Diagnosis and confirmation are open", async (t) => {
+  const { client, project } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis("printf broken > state.txt"),
+    { type: "text", text: "Rewound branch finished" },
+  ], [], async (directory) => {
+    await writeFile(join(directory, "state.txt"), "before\n");
+  });
+  await client.command("prompt", { message: "Change the file." });
+  await client.settledAfter(-1);
+  await writeFile(join(project, "state.txt"), "before Diagnosis\n");
+
+  const beforeCommand = await sendBackstep(client, "false");
+  const selection = await client.nextUi("select", beforeCommand);
+  client.respondUi(selection, { value: selection.options![0] });
+  const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
+  await writeFile(join(project, "state.txt"), "after confirm\n");
+  await writeFile(join(project, "new.txt"), "new after confirm\n");
+  client.respondUi(confirmation, { confirmed: true });
+  const notice = await client.nextUi("notify", client.frames.indexOf(confirmation));
+  assert.match(notice.message!, /restored.*just after you confirmed/i);
+  await commandDone(client, beforeCommand);
+
+  assert.equal(await readFile(join(project, "state.txt"), "utf8"), "after confirm\n");
+  assert.equal(await readFile(join(project, "new.txt"), "utf8"), "new after confirm\n");
+});
+
+test("Rewind and Restore clear the editor after tree navigation", async (t) => {
+  const { client } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis("printf broken > state.txt"),
+    { type: "text", text: "Rewound branch finished" },
+  ]);
+  await client.command("prompt", { message: "Change the file." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await sendBackstep(client, "false");
+  const { confirmation } = await chooseAndConfirm(client, beforeCommand);
+  await commandDone(client, beforeCommand);
+
+  const clears = client.frames.filter((frame) =>
+    frame.type === "extension_ui_request" && frame.method === "set_editor_text"
+    && client.frames.indexOf(frame) > client.frames.indexOf(confirmation));
+  assert.equal(clears.length, 2);
+  assert.deepEqual(clears.map((frame) => frame.text), ["", ""]);
+});
+
 test("stopping the Attempt restores everything", async (t) => {
   const { client, model, project } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt" } },
@@ -311,6 +384,30 @@ test("an Attempt crash restores everything and reports it", async (t) => {
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
   assert.deepEqual((await client.command("get_messages")).data, messagesBefore.data);
+  assert.equal((await client.command("get_tree")).data!.leafId, treeBefore.data!.leafId);
+});
+
+test("an Agent that never starts restores everything after the startup timeout", async (t) => {
+  const { client, project } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis("printf broken > state.txt"),
+  ], [join(root, "tests/fixtures/unregister-provider-before-attempt.ts")], async (directory) => {
+    await writeFile(join(directory, "state.txt"), "before\n");
+  }, { BACKSTEP_AGENT_START_TIMEOUT_MS: "50" });
+  await client.command("prompt", { message: "Change the file." });
+  await client.settledAfter(-1);
+  await writeFile(join(project, "state.txt"), "user edit\n");
+  const treeBefore = await client.command("get_tree");
+
+  const beforeCommand = await sendBackstep(client, "false");
+  const { confirmation } = await chooseAndConfirm(client, beforeCommand);
+  const notice = await client.nextUi("notify", client.frames.indexOf(confirmation));
+  assert.match(notice.message!, /did not start|never started|start.*timed out/i);
+  assert.match(notice.message!, /restored/i);
+  await commandDone(client, beforeCommand);
+
+  assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
   assert.equal((await client.command("get_tree")).data!.leafId, treeBefore.data!.leafId);
 });
 
@@ -439,6 +536,38 @@ test("a second Backstep command cannot interrupt a running Attempt", async (t) =
   const firstNotice = await client.nextUi("notify", client.frames.indexOf(secondNotice));
   assert.match(firstNotice.message!, /Check failed.*restored/i);
   await commandDone(client, beforeCommand);
+});
+
+test("new RPC input is blocked while Backstep owns the project", async (t) => {
+  const { client, model, project } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt; touch attempt-started" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis("printf broken > state.txt"),
+    { type: "tool", name: "bash", arguments: { command: "touch attempt-started" } },
+    { type: "text", text: "Rewound branch finished" },
+  ], [], async (directory) => {
+    await writeFile(join(directory, "state.txt"), "before\n");
+  });
+  await client.command("prompt", { message: "Change the file." });
+  await client.settledAfter(-1);
+  await writeFile(join(project, "state.txt"), "user edit\n");
+
+  const beforeCommand = await sendBackstep(
+    client,
+    "if [ -f attempt-started ]; then touch check-started; sleep 0.2; exit 1; else exit 1; fi",
+  );
+  const { confirmation } = await chooseAndConfirm(client, beforeCommand);
+  await waitForFile(join(project, "check-started"));
+  const blocked = await client.command("prompt", { message: "Change the project during Check." });
+  assert.equal(blocked.success, true);
+  const notice = await client.nextUi("notify", client.frames.indexOf(confirmation));
+  assert.match(notice.message!, /Backstep is running.*try again later/i);
+  const failure = await client.nextUi("notify", client.frames.indexOf(notice));
+  assert.match(failure.message!, /Check failed.*restored/i);
+  await commandDone(client, beforeCommand);
+
+  assert.equal(model.requests.length, 5);
+  assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
 });
 
 test("an extension approval gate still runs during the Attempt", async (t) => {

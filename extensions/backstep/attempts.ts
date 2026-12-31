@@ -43,6 +43,7 @@ export async function restoreState(
   try {
     const navigation = await ctx.navigateTree(previousLeaf);
     if (navigation.cancelled) errors.push("conversation could not be restored: tree navigation was cancelled");
+    else ctx.ui.setEditorText("");
   } catch (error) {
     errors.push(`conversation could not be restored: ${String(error)}`);
   }
@@ -64,6 +65,11 @@ export async function restoreState(
 
 export function createAttemptRunner(pi: ExtensionAPI) {
   let settledWaiter: ((event: AgentSettledEvent) => void) | undefined;
+  let agentStarted = false;
+
+  pi.on("agent_start", () => {
+    agentStarted = true;
+  });
 
   pi.on("agent_settled", (event) => {
     const waiter = settledWaiter;
@@ -75,22 +81,43 @@ export function createAttemptRunner(pi: ExtensionAPI) {
     ctx: ExtensionCommandContext,
     options: AttemptOptions,
   ): Promise<AttemptResult> {
+    agentStarted = false;
     const fail = async (reason: "check" | "stopped" | "crash", detail: string): Promise<AttemptResult> => {
       const restoreError = await restoreState(ctx, options.restoreSnapshot, options.previousLeaf);
       return { kind: "failed", reason, detail, restoreError };
     };
-    const settled = new Promise<AgentSettledEvent>((resolve) => {
+    let startupTimer: NodeJS.Timeout | undefined;
+    const settled = new Promise<AgentSettledEvent | { startupTimedOut: true }>((resolve) => {
       settledWaiter = resolve;
+      const configured = Number(process.env.BACKSTEP_AGENT_START_TIMEOUT_MS ?? 5_000);
+      const timeout = Number.isFinite(configured) && configured > 0 ? configured : 5_000;
+      const watch = (): void => {
+        startupTimer = setTimeout(() => {
+          if (agentStarted) return;
+          if (ctx.isIdle()) {
+            settledWaiter = undefined;
+            resolve({ startupTimedOut: true });
+          } else {
+            watch();
+          }
+        }, timeout);
+      };
+      watch();
     });
 
     try {
-      pi.sendUserMessage(options.hint);
+      pi.sendUserMessage(options.hint, { source: "extension" });
     } catch (error) {
       settledWaiter = undefined;
+      clearTimeout(startupTimer);
       return fail("crash", `Backstep could not start the Attempt: ${String(error)}`);
     }
 
     const event = await settled;
+    clearTimeout(startupTimer);
+    if ("startupTimedOut" in event) {
+      return fail("crash", "The Agent did not start after the Rewind.");
+    }
     const assistant = lastAssistant(ctx);
     if (event.aborted || assistant?.stopReason === "aborted") {
       return fail("stopped", "Backstep stopped during the Attempt.");

@@ -76,6 +76,7 @@ export interface FileSnapshot {
   directory: string;
   files: Record<string, FileRecord>;
   skipped: Record<string, SkippedPath>;
+  directories?: Record<string, true>;
 }
 
 export interface FileChange {
@@ -87,6 +88,7 @@ export interface FileChange {
 interface ScanResult {
   files: Record<string, FileRecord>;
   skipped: Record<string, SkippedPath>;
+  directories: Record<string, true>;
 }
 
 function isUnavailablePathError(error: unknown): boolean {
@@ -232,6 +234,7 @@ async function scanProject(root: string, options: ScanOptions = {}): Promise<Sca
   const includeLarge = options.includeLarge ?? false;
   const files: Record<string, FileRecord> = Object.create(null);
   const skipped: Record<string, SkippedPath> = Object.create(null);
+  const directories: Record<string, true> = Object.create(null);
   let fileCount = 0;
   let totalBytes = 0;
 
@@ -280,6 +283,7 @@ async function scanProject(root: string, options: ScanOptions = {}): Promise<Sca
         } else {
           try {
             await walk(path);
+            directories[name] = true;
           } catch (error) {
             skipUnavailablePath(name, error);
           }
@@ -307,7 +311,7 @@ async function scanProject(root: string, options: ScanOptions = {}): Promise<Sca
   }
 
   await walk(root);
-  return { files, skipped };
+  return { files, skipped, directories };
 }
 
 function sameFile(left: FileRecord | undefined, right: FileRecord | undefined): boolean {
@@ -447,6 +451,12 @@ function isFileSnapshot(value: unknown, directory: string, projectRoot: string):
     if (skipped.mtimeMs !== undefined && (typeof skipped.mtimeMs !== "number"
       || !Number.isFinite(skipped.mtimeMs) || skipped.mtimeMs < 0)) return false;
   }
+  if (value.directories !== undefined) {
+    if (!isObject(value.directories)) return false;
+    for (const [name, record] of Object.entries(value.directories)) {
+      if (!isSafeRelativePath(name) || record !== true) return false;
+    }
+  }
   return value.id === basename(directory);
 }
 
@@ -470,6 +480,7 @@ export async function loadSnapshot(snapshotRoot: string, key: string, projectRoo
   }
   snapshot.files = Object.assign(Object.create(null), snapshot.files);
   snapshot.skipped = Object.assign(Object.create(null), snapshot.skipped);
+  if (snapshot.directories) snapshot.directories = Object.assign(Object.create(null), snapshot.directories);
   return snapshot;
 }
 
@@ -518,6 +529,7 @@ async function captureSnapshotUnlocked(
     directory,
     files: Object.create(null),
     skipped: snapshot.skipped,
+    directories: snapshot.directories,
   };
 
   for (const [name, record] of Object.entries(snapshot.files)) {
@@ -573,6 +585,9 @@ function planChanges(
     }
   }
   for (const [name, before] of Object.entries(snapshot.skipped)) {
+    const after = current.skipped[name];
+    if (before.reason === "large" && after?.reason === "large"
+      && before.size === after.size && before.mtimeMs === after.mtimeMs) continue;
     changes.push({ path: name, kind: "skipped", reason: current.skipped[name]?.reason ?? before.reason });
   }
   for (const [name, after] of Object.entries(current.skipped)) {
@@ -695,11 +710,11 @@ async function prepareDestination(root: string, name: string): Promise<string> {
     try {
       if (!(await lstat(directory)).isDirectory()) {
         await rm(directory, { recursive: true, force: true });
-        await mkdir(directory, { mode: 0o700 });
+        await mkdir(directory);
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      await mkdir(directory, { mode: 0o700 });
+      await mkdir(directory);
     }
   }
   const destination = join(root, name);
@@ -707,9 +722,18 @@ async function prepareDestination(root: string, name: string): Promise<string> {
   return destination;
 }
 
-async function applySnapshot(snapshot: FileSnapshot, changes: FileChange[]): Promise<void> {
+async function applySnapshot(
+  snapshot: FileSnapshot,
+  changes: FileChange[],
+  currentDirectories: Record<string, true>,
+): Promise<void> {
   for (const change of changes) {
     if (change.kind === "delete") await rm(join(snapshot.root, change.path), { force: true });
+  }
+  if (snapshot.directories) {
+    for (const name of Object.keys(snapshot.directories).sort((a, b) => a.split("/").length - b.split("/").length)) {
+      await mkdir(join(snapshot.root, name), { recursive: true });
+    }
   }
   for (const change of changes) {
     if (change.kind !== "rewind") continue;
@@ -721,6 +745,18 @@ async function applySnapshot(snapshot: FileSnapshot, changes: FileChange[]): Pro
     } else {
       await copyStoredFile(snapshot, name, record, destination);
       await chmod(destination, record.mode);
+    }
+  }
+  if (!snapshot.directories) return;
+  const newDirectories = Object.keys(currentDirectories)
+    .filter((name) => !snapshot.directories?.[name])
+    .sort((a, b) => b.split("/").length - a.split("/").length);
+  for (const name of newDirectories) {
+    try {
+      await rmdir(join(snapshot.root, name));
+    } catch (error) {
+      if (["ENOENT", "ENOTEMPTY", "EEXIST", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) continue;
+      throw error;
     }
   }
 }
@@ -742,13 +778,14 @@ export async function rewindSnapshot(
     const current = await scanProject(snapshot.root, scanOptions);
     const changes = planChanges(snapshot, current, { restore: options.restore });
     try {
-      await applySnapshot(snapshot, changes);
+      await applySnapshot(snapshot, changes, current.directories);
     } catch (error) {
       try {
-        await applySnapshot(recovery, planChanges(recovery, await scanProject(snapshot.root, {
+        const recoveryCurrent = await scanProject(snapshot.root, {
           ...scanOptions,
           includeLarge: options.restore,
-        })));
+        });
+        await applySnapshot(recovery, planChanges(recovery, recoveryCurrent), recoveryCurrent.directories);
       } catch (recoveryError) {
         keepRecovery = true;
         throw new AggregateError(

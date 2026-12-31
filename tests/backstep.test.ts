@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, readdir, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -409,7 +409,7 @@ test("a snapshot limit is reported once per session and creates no Step snapshot
   assert.deepEqual(await readdir(sessionSnapshots), []);
 });
 
-test("a project that grows past the scan limit gets a notice instead of an extension error", async (t) => {
+test("a project that grows past the scan limit stops after selection instead of an extension error", async (t) => {
   const { client, project } = await startBackstep(t, [
     { type: "tool", name: "run_command", arguments: { command: "printf first" } },
     { type: "text", text: "Original branch finished" },
@@ -425,12 +425,15 @@ test("a project that grows past the scan limit gets a notice instead of an exten
 
   const beforeCommand = client.frames.length - 1;
   client.send("prompt", { message: "/backstep" });
-  const notice = await client.nextUi("notify", beforeCommand);
+  const diagnosisNotice = await client.nextUi("notify", beforeCommand);
+  assert.match(diagnosisNotice.message!, /asking Step 5/i);
+  const selection = await client.nextUi("select", client.frames.indexOf(diagnosisNotice));
+  client.respondUi(selection, { value: selection.options![0] });
+  const notice = await client.nextUi("notify", client.frames.indexOf(selection));
 
   assert.match(notice.message!, /snapshot limit/i);
   assert.equal(notice.notifyType, "warning");
   assert.equal(client.frames.some((frame) => frame.type === "extension_error"), false);
-  assert.equal(client.frames.some((frame) => frame.type === "extension_ui_request" && frame.method === "select"), false);
   assert.equal(client.frames.some((frame) => frame.type === "extension_ui_request" && frame.method === "confirm"), false);
 
   await client.waitFor(
@@ -474,6 +477,34 @@ test("a Step without a snapshot is described and its Candidate is dropped", asyn
   assert.match(selection.options![0], /Step 2/);
   assert.equal(model.requests.length, 4);
   client.respondUi(selection, { cancelled: true });
+});
+
+test("no selectable snapshot stops before requesting Step 5", async (t) => {
+  const { client, home, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf first" } },
+    { type: "text", text: "Original branch finished" },
+  ]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const projects = join(home, ".local", "share", "backstep", "snapshots");
+  const projectSnapshots = join(projects, (await readdir(projects))[0]);
+  const sessionSnapshots = join(projectSnapshots, (await readdir(projectSnapshots))[0]);
+  const [snapshot] = await readdir(sessionSnapshots);
+  await rename(join(sessionSnapshots, snapshot), join(sessionSnapshots, `${snapshot}-missing`));
+
+  const beforeCommand = client.frames.length - 1;
+  client.send("prompt", { message: "/backstep" });
+  const notice = await client.nextUi("notify", beforeCommand);
+  assert.match(notice.message!, /no Step with a file snapshot/i);
+  await client.waitFor(
+    (frame) => frame.type === "response" && frame.command === "prompt"
+      && client.frames.indexOf(frame) > client.frames.indexOf(notice),
+    "no-snapshot command response",
+  );
+
+  assert.equal(model.requests.length, 2);
+  assert.equal(client.frames.some((frame) => frame.type === "extension_ui_request" && frame.method === "select"), false);
 });
 
 test("a damaged snapshot record does not hide the other Steps", async (t) => {
@@ -521,7 +552,8 @@ for (const toolName of ["bash", "run_command"]) {
     const beforeCommand = client.frames.length - 1;
     client.send("prompt", { message: "/backstep" });
     const selection = await client.nextUi("select", beforeCommand);
-    assert.match(selection.options![0], /Step 1.*read/);
+    assert.equal(selection.options![0], "Step 1");
+    assert.match(selection.title!, /Step 1: read — file\.txt/);
     client.respondUi(selection, { value: selection.options![0] });
     const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
     assert.match(confirmation.message!, /effects outside the project stay/i);
@@ -553,8 +585,9 @@ test("a chosen Step rewinds the next request and keeps the dropped work as a bra
   const selection = await client.nextUi("select", beforeCommand);
   const options = selection.options!;
   assert.equal(options.length, 3);
-  assert.match(options[0], /Step 1.*bash.*printf first/);
-  assert.match(options[1], /Step 2.*bash.*printf second/);
+  assert.deepEqual(options, ["Step 1", "Step 2", "Cancel"]);
+  assert.match(selection.title!, /Step 1: bash — printf first/);
+  assert.match(selection.title!, /Step 2: bash — printf second/);
   client.respondUi(selection, { value: options[1] });
   await confirmSelection(client, selection);
   await client.settledAfter(client.frames.indexOf(selection));

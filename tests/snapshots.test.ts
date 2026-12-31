@@ -140,6 +140,71 @@ test("Restore writes only the file whose content changed", async (t) => {
   assert.equal((await stat(join(project, "untouched.txt"))).mtimeMs, old.getTime());
 });
 
+test("Restore keeps original empty directories and removes new empty directories", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-restore-directories-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  await mkdir(join(project, "original-empty"), { recursive: true });
+  await mkdir(join(project, "original-parent"), { recursive: true });
+  await writeFile(join(project, "original-parent", "keep.txt"), "before\n");
+  const snapshot = await captureSnapshot(project, snapshots);
+
+  await rename(join(project, "original-empty"), join(directory, "original-empty-away"));
+  await mkdir(join(project, "attempt-empty"), { recursive: true });
+  await mkdir(join(project, "attempt-parent"), { recursive: true });
+  await writeFile(join(project, "attempt-parent", "new.txt"), "new\n");
+
+  await restoreSnapshot(snapshot, project);
+
+  assert.equal((await stat(join(project, "original-empty"))).isDirectory(), true);
+  await assert.rejects(stat(join(project, "attempt-empty")), { code: "ENOENT" });
+  await assert.rejects(stat(join(project, "attempt-parent")), { code: "ENOENT" });
+  assert.equal(await readFile(join(project, "original-parent", "keep.txt"), "utf8"), "before\n");
+});
+
+test("Restore creates missing directories with the default umask permissions", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-restore-directory-mode-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  await mkdir(join(project, "nested"), { recursive: true });
+  await writeFile(join(project, "nested", "file.txt"), "before\n");
+  const snapshot = await captureSnapshot(project, snapshots);
+
+  await rename(join(project, "nested"), join(directory, "nested-away"));
+  await restoreSnapshot(snapshot, project);
+
+  assert.equal((await stat(join(project, "nested"))).mode & 0o777, 0o777 & ~process.umask());
+  assert.equal(await readFile(join(project, "nested", "file.txt"), "utf8"), "before\n");
+});
+
+test("Restore ignores unchanged large files but reports changed and new large files", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-restore-large-skip-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  await mkdir(project);
+  const large = join(project, "large.bin");
+  await writeFile(large, "");
+  await truncate(large, 20 * 1024 * 1024 + 1);
+  const snapshot = await captureSnapshot(project, snapshots);
+
+  assert.deepEqual(await restoreSnapshot(snapshot, project), []);
+
+  await truncate(large, 20 * 1024 * 1024 + 2);
+  assert.deepEqual(await restoreSnapshot(snapshot, project), [
+    { path: "large.bin", kind: "skipped", reason: "large" },
+  ]);
+
+  await writeFile(join(project, "new-large.bin"), "");
+  await truncate(join(project, "new-large.bin"), 20 * 1024 * 1024 + 3);
+  assert.deepEqual(await restoreSnapshot(snapshot, project), [
+    { path: "large.bin", kind: "skipped", reason: "large" },
+    { path: "new-large.bin", kind: "skipped", reason: "large" },
+  ]);
+});
+
 test("a failed Restore keeps its snapshot and reports its location", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "backstep-restore-failure-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

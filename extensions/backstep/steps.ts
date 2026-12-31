@@ -15,11 +15,10 @@ export interface Step {
 const MAX_FIELD_LENGTH = 1_200;
 
 function shorten(value: string): string {
-  const text = value.replace(/\s+/g, " ").trim();
-  if (text.length <= MAX_FIELD_LENGTH) return text;
+  if (value.length <= MAX_FIELD_LENGTH) return value;
   const marker = " [shortened] ";
   const kept = Math.floor((MAX_FIELD_LENGTH - marker.length) / 2);
-  return `${text.slice(0, kept)}${marker}${text.slice(-kept)}`;
+  return `${value.slice(0, kept)}${marker}${value.slice(-kept)}`;
 }
 
 function contentParts(content: unknown): string[] {
@@ -89,6 +88,10 @@ export function collectSteps(entries: SessionEntry[]): Step[] {
       const argumentsText = argumentsList.join("\n");
       const resultText = result ? contentText(result.content) : "";
       const number = steps.length + 1;
+      const exitCode = result?.details?.execution?.exitCode;
+      const resultStatus = result?.isError
+        ? " (error)"
+        : typeof exitCode === "number" && exitCode !== 0 ? ` (exit ${exitCode})` : "";
       steps.push({
         number,
         entryId: entry.id,
@@ -99,7 +102,7 @@ export function collectSteps(entries: SessionEntry[]): Step[] {
         requestText: [
           `Step ${number}: ${toolCall.name}`,
           `Arguments: ${shorten(argumentsText) || "(none)"}`,
-          `Result${result?.isError ? " (error)" : ""}: ${shorten(resultText) || "(none)"}`,
+          `Result${resultStatus}: ${shorten(resultText) || "(none)"}`,
         ].join("\n"),
       });
     }

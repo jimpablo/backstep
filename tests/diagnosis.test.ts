@@ -77,13 +77,16 @@ test("Diagnosis preselects the first Candidate and offers two alternatives and c
   const beforeCommand = await command(client);
   const selection = await client.nextUi("select", beforeCommand);
 
-  assert.equal(selection.options!.length, 4);
-  assert.match(selection.options![0], /Step 1/);
-  assert.match(selection.options![0], /printf first/);
-  assert.match(selection.options![0], /Step 1 caused the problem/);
-  assert.match(selection.options![1], /Step 2/);
-  assert.match(selection.options![2], /Step 3/);
-  assert.equal(selection.options![3], "Cancel");
+  assert.deepEqual(selection.options, ["Step 1", "Step 2", "Step 3", "Cancel"]);
+  assert.match(selection.title!, /Step 1: bash — printf first/);
+  assert.match(selection.title!, /Quote: printf first/);
+  assert.match(selection.title!, /Reason: Step 1 caused the problem/);
+  assert.match(selection.title!, /Step 2: bash — printf second/);
+  assert.match(selection.title!, /Quote: printf second/);
+  assert.match(selection.title!, /Reason: Step 2 caused the problem/);
+  assert.match(selection.title!, /Step 3: bash — printf third/);
+  assert.match(selection.title!, /Quote: printf third/);
+  assert.match(selection.title!, /Reason: Step 3 caused the problem/);
   assert.equal(model.requests.length, 5);
   assert.match(String(model.requests[4].model), /step-5$/);
 
@@ -95,6 +98,26 @@ test("Diagnosis preselects the first Candidate and offers two alternatives and c
   assert.equal(model.requests[5].model, "scripted");
   assert.match(JSON.stringify(model.requests[5].messages), /Do not repeat the first command/);
   assert.doesNotMatch(JSON.stringify(model.requests[5].messages), /Backstep rewound the conversation and project files to just before the Step you chose/);
+});
+
+test("the selection title shortens long Quotes and keeps options on one line", async (t) => {
+  const quote = `printf '${"x".repeat(300)}'`;
+  const { client } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: quote } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([candidate(1, quote)]),
+  ]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await command(client);
+  const selection = await client.nextUi("select", beforeCommand);
+  assert.deepEqual(selection.options, ["Step 1", "Cancel"]);
+  assert.match(selection.title!, /Quote: printf 'x{100}/);
+  assert.match(selection.title!, /\.\.\./);
+  assert.equal(selection.title!.includes(quote), false);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
 });
 
 test("the chosen Candidate's Hint is sent after the Rewind", async (t) => {
@@ -123,12 +146,13 @@ test("the chosen Candidate's Hint is sent after the Rewind", async (t) => {
   assert.match(rewoundRequest, /conversation and project files.*back/i);
 });
 
-test("continue advice shows the Hint and leaves everything unchanged", async (t) => {
+test("continue advice sends the Hint and leaves the current work in place", async (t) => {
   const hint = "Carry on with the current work; avoid changing the config.";
-  const { client, project } = await startBackstep(t, [
+  const { client, model, project } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf first" } },
     { type: "text", text: "Original branch finished" },
     diagnosis([candidate(1, "printf first", hint)], "continue"),
+    { type: "text", text: "Carried on with the Hint" },
   ]);
   await client.command("prompt", { message: "Please inspect the project." });
   await client.settledAfter(-1);
@@ -137,14 +161,22 @@ test("continue advice shows the Hint and leaves everything unchanged", async (t)
 
   const beforeCommand = await command(client);
   const selection = await client.nextUi("select", beforeCommand);
-  assert.match(selection.options![0], /Carry on/i);
-  assert.match(selection.options![0], /avoid changing the config/);
+  assert.equal(selection.options![0], "Carry on with this Hint");
+  assert.match(selection.title!, /avoid changing the config/);
   assert.equal(selection.options!.length, 3);
   client.respondUi(selection, { value: selection.options![0] });
+  await client.settledAfter(client.frames.indexOf(selection));
   await commandDone(client, beforeCommand);
 
-  assert.deepEqual((await client.command("get_messages")).data, messagesBefore.data);
-  assert.equal((await client.command("get_tree")).data!.leafId, treeBefore.data!.leafId);
+  assert.equal(model.requests.length, 4);
+  const continuedRequest = JSON.stringify(model.requests.at(-1)!.messages);
+  assert.match(continuedRequest, /Carry on with the current work; avoid changing the config/);
+  assert.doesNotMatch(continuedRequest, /Backstep rewound/);
+  const messagesAfter = (await client.command("get_messages")).data!.messages as Array<{ role: string; content: unknown }>;
+  const originalMessages = messagesBefore.data!.messages as Array<{ role: string; content: unknown }>;
+  assert.equal(messagesAfter.length, originalMessages.length + 2);
+  assert.deepEqual(messagesAfter.slice(0, originalMessages.length), originalMessages);
+  assert.notEqual((await client.command("get_tree")).data!.leafId, treeBefore.data!.leafId);
   await assert.rejects(readFile(join(project, "unexpected.txt")), { code: "ENOENT" });
 });
 
@@ -331,6 +363,26 @@ test("Diagnosis omits images and shortens long outputs without dropping Steps", 
   await commandDone(client, beforeCommand);
 });
 
+test("Step 5 receives multiline arguments with indentation intact", async (t) => {
+  const shellCommand = "printf 'def solve():\n    return 42\n' > solver.py";
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: shellCommand } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([candidate(1, "def solve():")]),
+  ]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await command(client);
+  const selection = await client.nextUi("select", beforeCommand);
+  const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
+  const request = messages.find((message) => message.role === "user")!.content;
+  assert.ok(request.includes(`Arguments: ${shellCommand}`));
+  assert.match(request, /def solve\(\):\n    return 42/);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
+});
+
 test("long outputs keep their beginning and end", async (t) => {
   const { client, model } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: {
@@ -353,6 +405,24 @@ test("long outputs keep their beginning and end", async (t) => {
   await commandDone(client, beforeCommand);
 });
 
+test("Step 5 sees a command exit code even when isError is false", async (t) => {
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "exit 3" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([candidate(1, "exit 3")]),
+  ]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await command(client);
+  const selection = await client.nextUi("select", beforeCommand);
+  const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
+  const request = messages.find((message) => message.role === "user")!.content;
+  assert.match(request, /Result \(exit 3\):/);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
+});
+
 test("Candidate quotes are checked against parsed content rather than escaped JSON", async (t) => {
   const { client, model } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf 'quoted \"value\"'" } },
@@ -369,8 +439,9 @@ test("Candidate quotes are checked against parsed content rather than escaped JS
   const beforeCommand = await command(client);
   const selection = await client.nextUi("select", beforeCommand);
   assert.equal(selection.options!.length, 2);
-  assert.match(selection.options![0], /quoted "value"/);
-  assert.doesNotMatch(selection.options![0], /\\"value\\"/);
+  assert.equal(selection.options![0], "Step 1");
+  assert.match(selection.title!, /quoted "value"/);
+  assert.doesNotMatch(selection.title!, /\\"value\\"/);
   assert.equal(selection.options![1], "Cancel");
   assert.equal(model.requests.length, 3);
   client.respondUi(selection, { value: selection.options![0] });
@@ -391,7 +462,8 @@ test("Candidate quotes ignore whitespace and newline differences", async (t) => 
   const beforeCommand = await command(client);
   const selection = await client.nextUi("select", beforeCommand);
   assert.equal(selection.options!.length, 2);
-  assert.match(selection.options![0], /printf/);
+  assert.equal(selection.options![0], "Step 1");
+  assert.match(selection.title!, /Quote: printf first/);
   assert.equal(model.requests.length, 3);
   client.respondUi(selection, { cancelled: true });
   await commandDone(client, beforeCommand);
@@ -410,8 +482,9 @@ test("Candidate quotes cannot span separately parsed fields", async (t) => {
   const beforeCommand = await command(client);
   const selection = await client.nextUi("select", beforeCommand);
   assert.equal(selection.options!.length, 2);
-  assert.match(selection.options![0], /printf first/);
-  assert.doesNotMatch(selection.options![0], /bash\nprintf first/);
+  assert.equal(selection.options![0], "Step 1");
+  assert.match(selection.title!, /Quote: printf first/);
+  assert.doesNotMatch(selection.title!, /bash\nprintf first/);
   assert.equal(model.requests.length, 4);
   client.respondUi(selection, { cancelled: true });
   await commandDone(client, beforeCommand);

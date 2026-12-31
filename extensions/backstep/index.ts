@@ -92,6 +92,12 @@ export default function backstep(pi: ExtensionAPI): void {
   let commandRunning = false;
   const runAttempt = createAttemptRunner(pi);
 
+  pi.on("input", (event, ctx) => {
+    if (!commandRunning || event.source === "extension") return { action: "continue" };
+    ctx.ui.notify("Backstep is running. Please try again later.", "warning");
+    return { action: "handled" };
+  });
+
   function notifySnapshotLimit(ctx: ExtensionContext, error: SnapshotLimitError): void {
     if (limitNoticeShown) return;
     limitNoticeShown = true;
@@ -148,19 +154,7 @@ export default function backstep(pi: ExtensionAPI): void {
       }
 
       const root = snapshotRoot(ctx.cwd, ctx.sessionManager.getSessionId());
-      let restoreSnapshot: FileSnapshot;
-      try {
-        restoreSnapshot = await captureSnapshot(ctx.cwd, join(root, "restore"));
-      } catch (error) {
-        if (error instanceof SnapshotLimitError) {
-          notifySnapshotLimit(ctx, error);
-          return;
-        }
-        ctx.ui.notify(`Backstep could not snapshot the project for Restore: ${String(error)}`, "error");
-        return;
-      }
-      const previousLeaf = ctx.sessionManager.getLeafId();
-      if (!previousLeaf) {
+      if (!ctx.sessionManager.getLeafId()) {
         ctx.ui.notify("Backstep could not find the current conversation branch. Nothing changed.", "error");
         return;
       }
@@ -168,6 +162,7 @@ export default function backstep(pi: ExtensionAPI): void {
       const check = args.trim() || undefined;
       let checkOutput: string | undefined;
       if (check) {
+        ctx.ui.notify(`Running Check: ${check}`, "info");
         const result = await runCheck(check, ctx.cwd);
         if (result.exitCode === 0 && !result.timedOut) {
           ctx.ui.notify("Check passed. Backstep stopped before the Diagnosis.", "info");
@@ -193,6 +188,10 @@ export default function backstep(pi: ExtensionAPI): void {
           unavailable++;
         }
       }
+      if (!steps.some((step) => step.snapshot)) {
+        ctx.ui.notify("Backstep found no Step with a file snapshot. Nothing changed.", "warning");
+        return;
+      }
       ctx.ui.notify("Backstep is asking Step 5 for a Diagnosis.", "info");
       const diagnosis = await diagnose(ctx, steps, checkOutput);
       if (diagnosis.kind === "error") {
@@ -200,14 +199,25 @@ export default function backstep(pi: ExtensionAPI): void {
         return;
       }
 
-      const candidateLabel = (candidate: Candidate): string =>
-        `${candidate.step.label}\nQuote: ${candidate.quote}\nReason: ${candidate.reason}`;
+      const shortenQuote = (quote: string): string => {
+        const text = quote.replace(/\s+/g, " ").trim();
+        return text.length > 180 ? `${text.slice(0, 177)}...` : text;
+      };
+      const candidateOption = (candidate: Candidate): string => `Step ${candidate.step.number}`;
+      const candidateDetails = diagnosis.candidates.map((candidate) => [
+        candidate.step.label,
+        `Quote: ${shortenQuote(candidate.quote)}`,
+        `Reason: ${candidate.reason}`,
+      ].join("\n")).join("\n\n");
       const carryOn = diagnosis.verdict === "continue"
-        ? [`Carry on with this Hint: ${diagnosis.candidates[0].hint}`]
+        ? ["Carry on with this Hint"]
         : [];
-      const options = [...carryOn, ...diagnosis.candidates.map(candidateLabel), "Cancel"];
+      const options = [...carryOn, ...diagnosis.candidates.map(candidateOption), "Cancel"];
+      const title = diagnosis.verdict === "continue"
+        ? `Carry on or go back to a Step?\n\nHint: ${diagnosis.candidates[0].hint}\n\n${candidateDetails}`
+        : `Go back to which Step?\n\n${candidateDetails}`;
       const selected = await ctx.ui.select(
-        diagnosis.verdict === "continue" ? "Carry on or go back to a Step?" : "Go back to which Step?",
+        title,
         options,
       );
       if (selected === undefined || selected === "Cancel") {
@@ -216,10 +226,11 @@ export default function backstep(pi: ExtensionAPI): void {
       }
 
       if (carryOn.length > 0 && selected === options[0]) {
+        pi.sendUserMessage(diagnosis.candidates[0].hint, { source: "extension" });
         ctx.ui.notify("Backstep kept the current conversation and files.", "info");
         return;
       }
-      const candidate = diagnosis.candidates.find((item) => candidateLabel(item) === selected);
+      const candidate = diagnosis.candidates.find((item) => candidateOption(item) === selected);
       if (!candidate) {
         ctx.ui.notify("Backstep cancelled. Nothing changed.", "info");
         return;
@@ -249,11 +260,29 @@ export default function backstep(pi: ExtensionAPI): void {
         return;
       }
 
+      let restoreSnapshot: FileSnapshot;
+      try {
+        restoreSnapshot = await captureSnapshot(ctx.cwd, join(root, "restore"));
+      } catch (error) {
+        if (error instanceof SnapshotLimitError) {
+          notifySnapshotLimit(ctx, error);
+          return;
+        }
+        ctx.ui.notify(`Backstep could not snapshot the project for Restore: ${String(error)}`, "error");
+        return;
+      }
+      const previousLeaf = ctx.sessionManager.getLeafId();
+      if (!previousLeaf) {
+        ctx.ui.notify("Backstep could not find the current conversation branch. Nothing changed.", "error");
+        return;
+      }
+
       const navigation = await ctx.navigateTree(step.parentId);
       if (navigation.cancelled) {
         ctx.ui.notify("Backstep could not change branches. Nothing changed.", "warning");
         return;
       }
+      ctx.ui.setEditorText("");
       try {
         await rewindSnapshot(step.snapshot, ctx.cwd);
       } catch (error) {
@@ -270,7 +299,7 @@ export default function backstep(pi: ExtensionAPI): void {
         ctx.ui.notify(`${unavailable} Step${unavailable === 1 ? "" : "s"} without a file snapshot could not be chosen.`, "warning");
       }
       if (!check) {
-        pi.sendUserMessage(`${REWIND_NOTICE}\n${candidate.hint}`);
+        pi.sendUserMessage(`${REWIND_NOTICE}\n${candidate.hint}`, { source: "extension" });
         return;
       }
       try {
@@ -285,7 +314,7 @@ export default function backstep(pi: ExtensionAPI): void {
         } else if (result.kind === "failed") {
           const restored = result.restoreError
             ? `Backstep could not fully restore everything: ${result.restoreError}`
-            : "Backstep restored the conversation and files to when /backstep was typed.";
+            : "Backstep restored the conversation and files to just after you confirmed.";
           const reason = result.reason === "stopped"
             ? "Backstep stopped during the Attempt."
             : `Attempt failed: ${result.detail}`;
@@ -294,7 +323,7 @@ export default function backstep(pi: ExtensionAPI): void {
       } catch (error) {
         const restoreError = await restoreState(ctx, restoreSnapshot, previousLeaf);
         ctx.ui.notify(
-          `Attempt failed: ${String(error)}. ${restoreError ?? "Backstep restored everything."}`,
+          `Attempt failed: ${String(error)}. ${restoreError ?? "Backstep restored the conversation and files to just after you confirmed."}`,
           restoreError ? "error" : "warning",
         );
       }

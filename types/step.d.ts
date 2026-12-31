@@ -33,6 +33,14 @@ declare module "@step-harness/coding-agent" {
     content: Array<TextContent | { type: "image"; [key: string]: unknown }>;
     isError: boolean;
     timestamp: number;
+    details?: {
+      execution?: {
+        exitCode?: number | null;
+        timedOut?: boolean;
+        [key: string]: unknown;
+      };
+      [key: string]: unknown;
+    };
     [key: string]: unknown;
   }
 
@@ -55,6 +63,7 @@ declare module "@step-harness/coding-agent" {
     select(title: string, options: string[]): Promise<string | undefined>;
     confirm(title: string, message: string): Promise<boolean>;
     notify(message: string, type?: "info" | "warning" | "error"): void;
+    setEditorText(text: string): void;
   }
 
   export interface ExtensionContext {
@@ -101,11 +110,14 @@ declare module "@step-harness/coding-agent" {
   }
 
   export interface ExtensionAPI {
-    sendUserMessage(message: string): void;
+    sendUserMessage(message: string, options?: { source?: "interactive" | "rpc" | "extension"; [key: string]: unknown }): void;
     on(event: "session_before_tree", handler: () => Promise<{ cancel?: boolean } | void>): void;
+    on(event: "session_tree", handler: (event: unknown, ctx: ExtensionContext) => void | Promise<void>): void;
     on(event: "session_start", handler: (event: unknown, ctx: ExtensionContext) => void | Promise<void>): void;
     on(event: "tool_call", handler: (event: unknown, ctx: ExtensionContext) => void | { block?: boolean; reason?: string } | Promise<void | { block?: boolean; reason?: string }>): void;
     on(event: "agent_settled", handler: (event: unknown, ctx: ExtensionContext) => void | Promise<void>): void;
+    on(event: "agent_start", handler: (event: unknown, ctx: ExtensionContext) => void | Promise<void>): void;
+    on(event: "input", handler: (event: { text: string; source: "interactive" | "rpc" | "extension"; [key: string]: unknown }, ctx: ExtensionContext) => { action: "continue" | "handled" | "transform"; text?: string } | Promise<{ action: "continue" | "handled" | "transform"; text?: string }> | void): void;
     registerCommand(name: string, command: {
       description: string;
       handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> | void;
@@ -117,5 +129,6 @@ declare module "@step-harness/coding-agent" {
       api: "openai-completions";
       models: ProviderModel[];
     }): void;
+    unregisterProvider(id: string): void;
   }
 }
