@@ -116,6 +116,15 @@ export class RpcClient {
     );
   }
 
+  async noticeMatching(pattern: RegExp, after = 0): Promise<RpcFrame> {
+    return this.waitFor(
+      (frame) => frame.type === "extension_ui_request" && frame.method === "notify"
+        && this.frames.indexOf(frame) > after && pattern.test(frame.message ?? ""),
+      `notice matching ${pattern}`,
+      DEFAULT_TIMEOUT_MS,
+    );
+  }
+
   respondUi(request: RpcFrame, response: Record<string, unknown>): void {
     this.process.stdin.write(`${JSON.stringify({
       type: "extension_ui_response",

@@ -148,7 +148,7 @@ test("cancelled tree navigation does not send the Hint or continue", async (t) =
   const selection = await client.nextUi("select", beforeCommand);
   client.respondUi(selection, { value: selection.options![0] });
   await confirmSelection(client, selection);
-  const notice = await client.nextUi("notify", client.frames.indexOf(selection));
+  const notice = await client.noticeMatching(/could not change branches/i, client.frames.indexOf(selection));
   assert.match(notice.message!, /could not change branches/i);
   assert.equal(notice.notifyType, "warning");
   await client.waitFor(
@@ -188,7 +188,7 @@ test("a cancelled conversation restoration is reported after a file failure", as
   const selection = await client.nextUi("select", beforeCommand);
   client.respondUi(selection, { value: selection.options![0] });
   await confirmSelection(client, selection);
-  const notice = await client.nextUi("notify", client.frames.indexOf(selection));
+  const notice = await client.noticeMatching(/conversation could not be restored/i, client.frames.indexOf(selection));
 
   assert.match(notice.message!, /conversation could not be restored/i);
   assert.equal(notice.notifyType, "error");
@@ -246,7 +246,7 @@ test("a busy agent gets a notice and nothing changes", async (t) => {
 
   const beforeCommand = client.frames.length - 1;
   client.send("prompt", { message: "/backstep" });
-  const notice = await client.nextUi("notify", beforeCommand);
+  const notice = await client.noticeMatching(/agent is working/i, beforeCommand);
   assert.match(notice.message!, /agent is working/i);
   assert.equal(notice.notifyType, "warning");
   await client.settledAfter(beforePrompt);
@@ -259,7 +259,7 @@ test("a session without a Step gets a notice and nothing changes", async (t) => 
   const { client, model } = await startBackstep(t, []);
   const beforeCommand = client.frames.length - 1;
   client.send("prompt", { message: "/backstep" });
-  const notice = await client.nextUi("notify", beforeCommand);
+  const notice = await client.noticeMatching(/no Step/i, beforeCommand);
   assert.match(notice.message!, /no Step/i);
   assert.equal(notice.notifyType, "warning");
   await client.waitFor(
@@ -370,7 +370,7 @@ test("a skipped-path conflict stops before confirmation and explains why", async
   client.send("prompt", { message: "/backstep" });
   const selection = await client.nextUi("select", beforeCommand);
   client.respondUi(selection, { value: selection.options![0] });
-  const notice = await client.nextUi("notify", client.frames.indexOf(selection));
+  const notice = await client.noticeMatching(/skipped data.*Nothing changed/i, client.frames.indexOf(selection));
 
   assert.match(notice.message!, /skipped data.*Nothing changed/i);
   assert.equal(notice.notifyType, "warning");
@@ -425,13 +425,13 @@ test("a project that grows past the scan limit stops after selection instead of 
 
   const beforeCommand = client.frames.length - 1;
   client.send("prompt", { message: "/backstep" });
-  const diagnosisNotice = await client.nextUi("notify", beforeCommand);
+  const diagnosisNotice = await client.noticeMatching(/asking Step 5/i, beforeCommand);
   assert.match(diagnosisNotice.message!, /asking Step 5/i);
   const selection = await client.nextUi("select", client.frames.indexOf(diagnosisNotice));
   const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
   assert.doesNotMatch(messages.find((message) => message.role === "user")!.content, /Project files after this Step:/);
   client.respondUi(selection, { value: selection.options![0] });
-  const notice = await client.nextUi("notify", client.frames.indexOf(selection));
+  const notice = await client.noticeMatching(/snapshot limit/i, client.frames.indexOf(selection));
 
   assert.match(notice.message!, /snapshot limit/i);
   assert.equal(notice.notifyType, "warning");
@@ -497,7 +497,7 @@ test("no selectable snapshot stops before requesting Step 5", async (t) => {
 
   const beforeCommand = client.frames.length - 1;
   client.send("prompt", { message: "/backstep" });
-  const notice = await client.nextUi("notify", beforeCommand);
+  const notice = await client.noticeMatching(/no Step with a file snapshot/i, beforeCommand);
   assert.match(notice.message!, /no Step with a file snapshot/i);
   await client.waitFor(
     (frame) => frame.type === "response" && frame.command === "prompt"

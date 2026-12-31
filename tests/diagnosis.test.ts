@@ -692,9 +692,9 @@ test("Step 5 is asked once more when every Candidate quote is invalid", async (t
   const treeBefore = await client.command("get_tree");
 
   const beforeCommand = await command(client);
-  const started = await client.nextUi("notify", beforeCommand);
+  const started = await client.noticeMatching(/asking Step 5/i, beforeCommand);
   assert.match(started.message!, /asking Step 5/i);
-  const notice = await client.nextUi("notify", client.frames.indexOf(started));
+  const notice = await client.noticeMatching(/no valid Candidate/i, client.frames.indexOf(started));
   assert.match(notice.message!, /no valid Candidate/i);
   assert.equal(notice.notifyType, "warning");
   await commandDone(client, beforeCommand);
@@ -736,9 +736,9 @@ test("an unreachable Step 5 reports the failure and changes nothing", async (t) 
   const treeBefore = await client.command("get_tree");
 
   const beforeCommand = await command(client);
-  const started = await client.nextUi("notify", beforeCommand);
+  const started = await client.noticeMatching(/asking Step 5/i, beforeCommand);
   assert.match(started.message!, /asking Step 5/i);
-  const notice = await client.nextUi("notify", client.frames.indexOf(started));
+  const notice = await client.noticeMatching(/Step 5.*could not be reached/i, client.frames.indexOf(started));
   assert.match(notice.message!, /Step 5.*could not be reached/i);
   assert.equal(notice.notifyType, "error");
   await commandDone(client, beforeCommand);
@@ -761,9 +761,9 @@ test("a slow Step 5 times out without changing the Conversation", async (t) => {
   const messagesBefore = await client.command("get_messages");
 
   const beforeCommand = await command(client);
-  const started = await client.nextUi("notify", beforeCommand);
+  const started = await client.noticeMatching(/asking Step 5/i, beforeCommand);
   assert.match(started.message!, /asking Step 5/i);
-  const notice = await client.nextUi("notify", client.frames.indexOf(started));
+  const notice = await client.noticeMatching(/Step 5.*(timed out|could not be reached)/i, client.frames.indexOf(started));
   assert.match(notice.message!, /Step 5.*(timed out|could not be reached)/i);
   await commandDone(client, beforeCommand);
 
@@ -780,9 +780,9 @@ test("a missing Step 5 model is reported before calling complete", async (t) => 
   await client.settledAfter(-1);
 
   const beforeCommand = await command(client);
-  const started = await client.nextUi("notify", beforeCommand);
+  const started = await client.noticeMatching(/asking Step 5/i, beforeCommand);
   assert.match(started.message!, /asking Step 5/i);
-  const notice = await client.nextUi("notify", client.frames.indexOf(started));
+  const notice = await client.noticeMatching(/Step 5.*(not available|not found)/i, client.frames.indexOf(started));
   assert.match(notice.message!, /Step 5.*(not available|not found)/i);
   await commandDone(client, beforeCommand);
 

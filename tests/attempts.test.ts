@@ -39,20 +39,17 @@ async function commandDone(client: RpcClient, after: number): Promise<void> {
   );
 }
 
-async function chooseAndConfirm(client: RpcClient, beforeCommand: number) {
+async function chooseAndConfirm(
+  client: RpcClient,
+  beforeCommand: number,
+  beforeConfirm?: () => Promise<void>,
+) {
   const selection = await client.nextUi("select", beforeCommand);
+  await beforeConfirm?.();
   client.respondUi(selection, { value: selection.options![0] });
   const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
   client.respondUi(confirmation, { confirmed: true });
   return { selection, confirmation };
-}
-
-async function noticeMatching(client: RpcClient, pattern: RegExp, after: number) {
-  return client.waitFor(
-    (frame) => frame.type === "extension_ui_request" && frame.method === "notify"
-      && client.frames.indexOf(frame) > after && pattern.test(frame.message ?? ""),
-    `notice matching ${pattern}`,
-  );
 }
 
 async function waitForFile(path: string): Promise<void> {
@@ -81,7 +78,7 @@ test("Check announces its command before running", async (t) => {
   const beforeCommand = await sendBackstep(client, "printf check-started; exit 1");
   const notice = await client.nextUi("notify", beforeCommand);
   assert.match(notice.message!, /Running Check: printf check-started; exit 1/i);
-  const diagnosisNotice = await client.nextUi("notify", client.frames.indexOf(notice));
+  const diagnosisNotice = await client.noticeMatching(/asking Step 5/i, client.frames.indexOf(notice));
   assert.match(diagnosisNotice.message!, /asking Step 5/i);
   const selection = await client.nextUi("select", client.frames.indexOf(diagnosisNotice));
   assert.equal(model.requests.length, 3);
@@ -135,7 +132,7 @@ test("a passing initial Check keeps files changed during the Check", async (t) =
   await writeFile(join(project, "state.txt"), "user edit\n");
   await writeFile(join(project, "new.txt"), "new file\n");
   await writeFile(join(project, "check-finish"), "");
-  await noticeMatching(client, /Check passed/i, beforeCommand);
+  await client.noticeMatching(/Check passed/i, beforeCommand);
   await commandDone(client, beforeCommand);
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
@@ -179,9 +176,9 @@ test("a passing Check runs before the Diagnosis and stops", async (t) => {
   const treeBefore = await client.command("get_tree");
 
   const beforeCommand = await sendBackstep(client, "true");
-  const started = await client.nextUi("notify", beforeCommand);
+  const started = await client.noticeMatching(/Running Check: true/i, beforeCommand);
   assert.match(started.message!, /Running Check: true/i);
-  const notice = await client.nextUi("notify", client.frames.indexOf(started));
+  const notice = await client.noticeMatching(/Check passed/i, client.frames.indexOf(started));
   assert.match(notice.message!, /Check passed/i);
   await commandDone(client, beforeCommand);
 
@@ -200,9 +197,9 @@ test("a Check uses the main process exit code without waiting for background out
 
   const started = Date.now();
   const beforeCommand = await sendBackstep(client, "sleep 6 & echo ok; exit 0");
-  const running = await client.nextUi("notify", beforeCommand);
+  const running = await client.noticeMatching(/Running Check: sleep 6 & echo ok; exit 0/i, beforeCommand);
   assert.match(running.message!, /Running Check: sleep 6 & echo ok; exit 0/i);
-  const notice = await client.nextUi("notify", client.frames.indexOf(running));
+  const notice = await client.noticeMatching(/Check passed/i, client.frames.indexOf(running));
   assert.match(notice.message!, /Check passed/i);
   await commandDone(client, beforeCommand);
 
@@ -309,7 +306,7 @@ test("a passing Attempt keeps the new conversation and files", async (t) => {
 
   const beforeCommand = await sendBackstep(client, 'test "$(cat state.txt)" = fixed');
   const { confirmation } = await chooseAndConfirm(client, beforeCommand);
-  await noticeMatching(client, /Check passed/i, client.frames.indexOf(confirmation));
+  await client.noticeMatching(/Check passed/i, client.frames.indexOf(confirmation));
   await commandDone(client, beforeCommand);
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "fixed");
@@ -335,7 +332,7 @@ test("a failing Attempt restores the conversation and the user's file edits", as
 
   const beforeCommand = await sendBackstep(client, 'test "$(cat state.txt)" = fixed');
   const { confirmation } = await chooseAndConfirm(client, beforeCommand);
-  await noticeMatching(client, /Check failed.*restored/i, client.frames.indexOf(confirmation));
+  await client.noticeMatching(/Check failed.*restored/i, client.frames.indexOf(confirmation));
   await commandDone(client, beforeCommand);
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
@@ -363,7 +360,7 @@ test("Restore keeps file edits made while Diagnosis and confirmation are open", 
   await writeFile(join(project, "state.txt"), "after confirm\n");
   await writeFile(join(project, "new.txt"), "new after confirm\n");
   client.respondUi(confirmation, { confirmed: true });
-  await noticeMatching(client, /restored.*just after you confirmed/i, client.frames.indexOf(confirmation));
+  await client.noticeMatching(/restored.*just after you confirmed/i, client.frames.indexOf(confirmation));
   await commandDone(client, beforeCommand);
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "after confirm\n");
@@ -410,7 +407,7 @@ test("stopping the Attempt restores everything", async (t) => {
   const { confirmation } = await chooseAndConfirm(client, beforeCommand);
   await model.waitForRequests(4);
   await client.command("abort");
-  await noticeMatching(client, /stopped.*restored/i, client.frames.indexOf(confirmation));
+  await client.noticeMatching(/stopped.*restored/i, client.frames.indexOf(confirmation));
   await commandDone(client, beforeCommand);
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
@@ -420,7 +417,7 @@ test("stopping the Attempt restores everything", async (t) => {
 
 test("a hanging Check times out, stops its child and restores everything", async (t) => {
   const { client, home, project } = await startBackstep(t, [
-    { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt; touch attempt-started" } },
+    { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt" } },
     { type: "text", text: "Original branch finished" },
     diagnosis("printf broken > state.txt"),
     { type: "tool", name: "bash", arguments: { command: "touch attempt-started" } },
@@ -437,8 +434,10 @@ test("a hanging Check times out, stops its child and restores everything", async
     client,
     'if [ -f attempt-started ]; then sleep 5 & echo $! > "$HOME/child.pid"; wait; else exit 1; fi',
   );
-  const { confirmation } = await chooseAndConfirm(client, beforeCommand);
-  await noticeMatching(client, /timed out.*restored/i, client.frames.indexOf(confirmation));
+  const { confirmation } = await chooseAndConfirm(client, beforeCommand, async () => {
+    await assert.rejects(readFile(join(home, "child.pid")), { code: "ENOENT" });
+  });
+  await client.noticeMatching(/timed out.*restored/i, client.frames.indexOf(confirmation));
   await commandDone(client, beforeCommand);
 
   const pid = Number(await readFile(join(home, "child.pid"), "utf8"));
@@ -464,7 +463,7 @@ test("an Attempt crash restores everything and reports it", async (t) => {
 
   const beforeCommand = await sendBackstep(client, "false");
   const { confirmation } = await chooseAndConfirm(client, beforeCommand);
-  await noticeMatching(client, /Attempt 1 of 3 failed.*Attempt crashed.*restored/i, client.frames.indexOf(confirmation));
+  await client.noticeMatching(/Attempt 1 of 3 failed.*Attempt crashed.*restored/i, client.frames.indexOf(confirmation));
   await commandDone(client, beforeCommand);
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
@@ -487,7 +486,7 @@ test("an Agent that never starts restores everything after the startup timeout",
 
   const beforeCommand = await sendBackstep(client, "false");
   const { confirmation } = await chooseAndConfirm(client, beforeCommand);
-  await noticeMatching(client, /did not start.*restored/i, client.frames.indexOf(confirmation));
+  await client.noticeMatching(/did not start.*restored/i, client.frames.indexOf(confirmation));
   await commandDone(client, beforeCommand);
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
@@ -509,7 +508,7 @@ test("a preview scan limit keeps files changed by the failing Check", async (t) 
   );
   const selection = await client.nextUi("select", beforeCommand);
   client.respondUi(selection, { value: selection.options![0] });
-  const notice = await client.nextUi("notify", client.frames.indexOf(selection));
+  const notice = await client.noticeMatching(/snapshot limit/i, client.frames.indexOf(selection));
   assert.match(notice.message!, /snapshot limit/i);
   await commandDone(client, beforeCommand);
   assert.equal((await stat(join(project, "large-0.bin"))).size, 20 * 1024 * 1024);
@@ -530,8 +529,8 @@ test("Restore keeps a new oversized file and reports it", async (t) => {
   client.respondUi(selection, { value: selection.options![0] });
   const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
   client.respondUi(confirmation, { confirmed: true });
-  const skippedNotice = await noticeMatching(client, /Skipped paths were not restored/i, client.frames.indexOf(confirmation));
-  await noticeMatching(client, /Check failed.*not restored/i, client.frames.indexOf(skippedNotice));
+  const skippedNotice = await client.noticeMatching(/Skipped paths were not restored/i, client.frames.indexOf(confirmation));
+  await client.noticeMatching(/Check failed.*not restored/i, client.frames.indexOf(skippedNotice));
   await commandDone(client, beforeCommand);
   assert.equal((await stat(join(project, "new-large.bin"))).size, 20 * 1024 * 1024 + 1);
 });
@@ -557,7 +556,7 @@ test("Restore reports an unreadable file instead of claiming success", async (t)
   client.respondUi(selection, { value: selection.options![0] });
   const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
   client.respondUi(confirmation, { confirmed: true });
-  await noticeMatching(client, /Check failed.*unreadable.*not restored/i, client.frames.indexOf(selection));
+  await client.noticeMatching(/Check failed.*unreadable.*not restored/i, client.frames.indexOf(selection));
   await commandDone(client, beforeCommand);
   await chmod(join(project, "state.txt"), 0o600);
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "after");
@@ -584,14 +583,14 @@ test("Restore rewinds a covered file that became oversized", async (t) => {
   client.respondUi(selection, { value: selection.options![0] });
   const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
   client.respondUi(confirmation, { confirmed: true });
-  await noticeMatching(client, /Check failed.*restored/i, client.frames.indexOf(selection));
+  await client.noticeMatching(/Check failed.*restored/i, client.frames.indexOf(selection));
   await commandDone(client, beforeCommand);
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "before\n");
 });
 
 test("a second Backstep command cannot interrupt a running Attempt", async (t) => {
   const { client, project } = await startBackstep(t, [
-    { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt; touch attempt-started" } },
+    { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt" } },
     { type: "text", text: "Original branch finished" },
     diagnosis("printf broken > state.txt"),
     { type: "tool", name: "bash", arguments: { command: "touch attempt-started" } },
@@ -604,21 +603,23 @@ test("a second Backstep command cannot interrupt a running Attempt", async (t) =
 
   const beforeCommand = await sendBackstep(
     client,
-    "if [ -f attempt-started ]; then touch check-started; sleep 1; exit 1; else exit 1; fi",
+    "if [ -f attempt-started ]; then touch attempt-check-started; sleep 1; exit 1; else exit 1; fi",
   );
-  const { confirmation } = await chooseAndConfirm(client, beforeCommand);
-  await waitForFile(join(project, "check-started"));
+  const { confirmation } = await chooseAndConfirm(client, beforeCommand, async () => {
+    await assert.rejects(readFile(join(project, "attempt-check-started")), { code: "ENOENT" });
+  });
+  await waitForFile(join(project, "attempt-check-started"));
   const secondCommand = client.frames.length - 1;
   client.send("prompt", { message: "/backstep true" });
-  const secondNotice = await client.nextUi("notify", secondCommand);
+  const secondNotice = await client.noticeMatching(/already running|in progress/i, secondCommand);
   assert.match(secondNotice.message!, /already running|in progress/i);
-  await noticeMatching(client, /Check failed.*restored/i, client.frames.indexOf(secondNotice));
+  await client.noticeMatching(/Check failed.*restored/i, client.frames.indexOf(secondNotice));
   await commandDone(client, beforeCommand);
 });
 
 test("new RPC input is blocked while Backstep owns the project", async (t) => {
   const { client, model, project } = await startBackstep(t, [
-    { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt; touch attempt-started" } },
+    { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt" } },
     { type: "text", text: "Original branch finished" },
     diagnosis("printf broken > state.txt"),
     { type: "tool", name: "bash", arguments: { command: "touch attempt-started" } },
@@ -633,14 +634,16 @@ test("new RPC input is blocked while Backstep owns the project", async (t) => {
 
   const beforeCommand = await sendBackstep(
     client,
-    "if [ -f attempt-started ]; then touch check-started; sleep 0.2; exit 1; else exit 1; fi",
+    "if [ -f attempt-started ]; then touch attempt-check-started; sleep 0.2; exit 1; else exit 1; fi",
   );
-  const { confirmation } = await chooseAndConfirm(client, beforeCommand);
-  await waitForFile(join(project, "check-started"));
+  const { confirmation } = await chooseAndConfirm(client, beforeCommand, async () => {
+    await assert.rejects(readFile(join(project, "attempt-check-started")), { code: "ENOENT" });
+  });
+  await waitForFile(join(project, "attempt-check-started"));
   const blocked = await client.command("prompt", { message: "Change the project during Check." });
   assert.equal(blocked.success, true);
-  const notice = await noticeMatching(client, /Backstep is running.*try again later/i, client.frames.indexOf(confirmation));
-  await noticeMatching(client, /Check failed.*restored/i, client.frames.indexOf(notice));
+  const notice = await client.noticeMatching(/Backstep is running.*try again later/i, client.frames.indexOf(confirmation));
+  await client.noticeMatching(/Check failed.*restored/i, client.frames.indexOf(notice));
   await commandDone(client, beforeCommand);
 
   assert.equal(model.requests.length, 6);
@@ -663,7 +666,7 @@ test("an extension approval gate still runs during the Attempt", async (t) => {
   const approval = await client.nextUi("select", client.frames.indexOf(confirmation));
   assert.match(approval.title!, /protected command/i);
   client.respondUi(approval, { value: "No" });
-  await noticeMatching(client, /Check failed.*restored/i, client.frames.indexOf(approval));
+  await client.noticeMatching(/Check failed.*restored/i, client.frames.indexOf(approval));
   await commandDone(client, beforeCommand);
   await assert.rejects(readFile(join(project, "protected.txt")), { code: "ENOENT" });
 });

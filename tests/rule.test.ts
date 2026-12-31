@@ -67,7 +67,7 @@ test("only the exact first word --rule enables rule mode", async (t) => {
   await client.settledAfter(-1);
 
   const beforeCommand = await sendBackstep(client, "--rule=true");
-  const running = await client.nextUi("notify", beforeCommand);
+  const running = await client.noticeMatching(/Running Check: --rule=true/i, beforeCommand);
   assert.match(running.message!, /Running Check: --rule=true/);
   const selection = await client.nextUi("select", client.frames.indexOf(running));
   assert.equal(model.requests.length, 3);
@@ -236,7 +236,7 @@ test("--rule does nothing when no Step raised an error", async (t) => {
   const treeBefore = await client.command("get_tree");
 
   const beforeCommand = await sendBackstep(client, "--rule touch should-not-exist");
-  const notice = await client.nextUi("notify", beforeCommand);
+  const notice = await client.noticeMatching(/rule does not apply.*no Step raised an error/i, beforeCommand);
   assert.match(notice.message!, /rule does not apply.*no Step raised an error/i);
   await commandDone(client, beforeCommand);
 
@@ -265,7 +265,7 @@ test("--rule does nothing when the selected Step has no snapshot", async (t) => 
   await writeFile(join(projects, projectSnapshots[0], sessionSnapshots[0], snapshot, "manifest.json"), "{damaged");
 
   const beforeCommand = await sendBackstep(client, "--rule");
-  const notice = await client.nextUi("notify", beforeCommand);
+  const notice = await client.noticeMatching(/rule does not apply.*Step 1 has no file snapshot/i, beforeCommand);
   assert.match(notice.message!, /rule does not apply.*Step 1 has no file snapshot/i);
   await commandDone(client, beforeCommand);
 

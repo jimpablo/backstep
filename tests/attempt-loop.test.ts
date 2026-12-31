@@ -501,9 +501,9 @@ test("backstep stop interrupts a pending Diagnosis without changing anything", a
   const treeBefore = await client.command("get_tree");
 
   const beforeCommand = await sendBackstep(client, "false");
-  const running = await client.nextUi("notify", beforeCommand);
+  const running = await client.noticeMatching(/Running Check: false/i, beforeCommand);
   assert.match(running.message!, /Running Check: false/i);
-  const started = await client.nextUi("notify", client.frames.indexOf(running));
+  const started = await client.noticeMatching(/asking Step 5/i, client.frames.indexOf(running));
   assert.match(started.message!, /asking Step 5/i);
   await model.waitForRequests(3);
   const stopped = await client.command("prompt", { message: "/backstep stop" });
@@ -521,7 +521,7 @@ test("backstep stop only notifies when no command is running", async (t) => {
   const beforeCommand = client.frames.length - 1;
   const response = await client.command("prompt", { message: "/backstep stop" });
   assert.equal(response.success, true);
-  const notice = await client.nextUi("notify", beforeCommand);
+  const notice = await client.noticeMatching(/Backstep is not running/i, beforeCommand);
   assert.match(notice.message!, /Backstep is not running/i);
   assert.equal(model.requests.length, 0);
 });
