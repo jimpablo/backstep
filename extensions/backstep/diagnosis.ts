@@ -13,6 +13,8 @@ Give one first choice and at most two alternatives, best first.
 Every quote must be copied exactly from the parsed content of that Step, not from escaped JSON.
 The Hint must say what went wrong and what to avoid, without giving the answer.
 Use "continue" only for a small mistake that can be fixed by more chatting.
+When Previous Attempts and Unused Candidates are present, prefer an unused Candidate.
+You may propose a new Step or a new Hint, but never repeat the same Step with the same Hint.
 If the Conversation is stuck, you must use "rewind".`;
 
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -36,18 +38,41 @@ export interface Candidate {
   hint: string;
 }
 
+export interface AttemptFeedback {
+  number: number;
+  step: Step;
+  hint: string;
+  actions: string;
+  checkOutput?: string;
+  result: "passed" | "failed" | "stopped";
+  detail: string;
+}
+
+export interface DiagnosisOptions {
+  signal?: AbortSignal;
+  attempts?: AttemptFeedback[];
+  unusedCandidates?: Candidate[];
+}
+
 export type DiagnosisResult =
   | { kind: "diagnosis"; verdict: "rewind" | "continue"; candidates: Candidate[] }
   | { kind: "error"; message: string; severity: "warning" | "error" };
+
+export function classifyAgentFailure(message: string): "transient" | "conversation" | "other" {
+  if (/rate.?limit|network|sign.?in|log[- ]?in|api key|unauthorized|authentication|\b(?:401|403|429|5\d\d)\b/i.test(message)) {
+    return "transient";
+  }
+  if (/\b400\b|bad request|invalid[_ -]?(?:image|request|argument)|malformed (?:image|request)|field required|messages\[|image.*(?:invalid|malformed|could not be (?:decoded|parsed))|invalid.*image/i.test(message)) {
+    return "conversation";
+  }
+  return "other";
+}
 
 function stuckConversationError(entries: AssistantMessage[]): string | undefined {
   const last = entries.at(-1);
   if (!last || last.stopReason !== "error") return undefined;
   const error = String(last.errorMessage ?? "");
-  if (/rate.?limit|network|sign.?in|unauthorized|authentication|\b(?:401|403|429|5\d\d)\b/i.test(error)) return undefined;
-  return /\b400\b|bad request|invalid[_ -]?(?:image|request|argument)|malformed (?:image|request)|field required|messages\[|image.*(?:invalid|malformed|could not be (?:decoded|parsed))|invalid.*image/i.test(error)
-    ? error
-    : undefined;
+  return classifyAgentFailure(error) === "conversation" ? error : undefined;
 }
 
 function parseDiagnosis(text: string): RawDiagnosis {
@@ -103,17 +128,43 @@ async function requestDiagnosis(
   stuckError?: string,
   retry = false,
   checkOutput?: string,
+  options: DiagnosisOptions = {},
 ): Promise<RawDiagnosis> {
   const model = diagnosisModel(ctx);
   if (!model) throw new Error("Step 5 model is not available in this session.");
   const timeout = Number(process.env.BACKSTEP_DIAGNOSIS_TIMEOUT_MS ?? DEFAULT_TIMEOUT_MS);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
+  let timedOut = false;
+  const onAbort = (): void => controller.abort();
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+  if (options.signal?.aborted) controller.abort();
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeout);
   const retryNote = retry
     ? "\nNo Candidate in the previous reply had a quote found in the parsed Step content. Return a new Diagnosis with valid quotes."
     : "";
   const checkText = checkOutput === undefined ? "" : `\n\nCheck output:\n${checkOutput}`;
   const errorText = stuckError === undefined ? "" : `\n\nStuck Conversation error:\n${stuckError}`;
+  const attemptsText = options.attempts?.length
+    ? `\n\nPrevious Attempts:\n${options.attempts.map((attempt) => [
+        `Attempt ${attempt.number} ${attempt.result}`,
+        `Step: ${attempt.step.label}`,
+        `Hint: ${attempt.hint}`,
+        `Agent actions:\n${attempt.actions || "(none)"}`,
+        attempt.checkOutput === undefined ? "" : `Check output:\n${attempt.checkOutput}`,
+        `Detail: ${attempt.detail}`,
+      ].filter(Boolean).join("\n")).join("\n\n")}`
+    : "";
+  const unusedText = options.unusedCandidates?.length
+    ? `\n\nUnused Candidates:\n${options.unusedCandidates.map((candidate) => [
+        candidate.step.label,
+        `Quote: ${candidate.quote}`,
+        `Reason: ${candidate.reason}`,
+        `Hint: ${candidate.hint}`,
+      ].join("\n")).join("\n\n")}`
+    : "";
   try {
     const response = await ctx.modelRegistry.complete(
       model,
@@ -121,7 +172,7 @@ async function requestDiagnosis(
         systemPrompt: SYSTEM_PROMPT,
         messages: [{
           role: "user",
-          content: `Stuck Conversation: ${stuck ? "yes" : "no"}${retryNote}${errorText}\n\n${transcript}${checkText}`,
+          content: `Stuck Conversation: ${stuck ? "yes" : "no"}${retryNote}${errorText}\n\n${transcript}${checkText}${attemptsText}${unusedText}`,
           timestamp: Date.now(),
         } satisfies UserMessage],
       },
@@ -139,10 +190,12 @@ async function requestDiagnosis(
       .join("\n");
     return parseDiagnosis(text);
   } catch (error) {
-    if (controller.signal.aborted) throw new Error("Step 5 timed out.");
+    if (options.signal?.aborted) throw new Error("Step 5 request was aborted.");
+    if (timedOut) throw new Error("Step 5 timed out.");
     throw error;
   } finally {
     clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -150,6 +203,7 @@ export async function diagnose(
   ctx: ExtensionContext,
   steps: Step[],
   checkOutput?: string,
+  options: DiagnosisOptions = {},
 ): Promise<DiagnosisResult> {
   const branch = ctx.sessionManager.getBranch();
   const assistants = branch
@@ -160,10 +214,10 @@ export async function diagnose(
   const transcript = conversationText(branch, steps);
 
   try {
-    let raw = await requestDiagnosis(ctx, transcript, stuck, stuckError, false, checkOutput);
+    let raw = await requestDiagnosis(ctx, transcript, stuck, stuckError, false, checkOutput, options);
     let candidates = validCandidates(raw, steps);
     if (candidates.length === 0) {
-      raw = await requestDiagnosis(ctx, transcript, stuck, stuckError, true, checkOutput);
+      raw = await requestDiagnosis(ctx, transcript, stuck, stuckError, true, checkOutput, options);
       candidates = validCandidates(raw, steps);
       if (candidates.length === 0) {
         return {
@@ -177,6 +231,7 @@ export async function diagnose(
     return { kind: "diagnosis", verdict, candidates };
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
+    if (/aborted/i.test(detail)) return { kind: "error", message: "Step 5 request was aborted. Nothing changed.", severity: "warning" };
     if (/not available/i.test(detail)) return { kind: "error", message: `${detail} Nothing changed.`, severity: "error" };
     if (/timed out/i.test(detail)) return { kind: "error", message: `${detail} Nothing changed.`, severity: "error" };
     return { kind: "error", message: `Step 5 could not be reached: ${detail} Nothing changed.`, severity: "error" };

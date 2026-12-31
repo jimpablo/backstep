@@ -60,8 +60,8 @@ declare module "@step-harness/coding-agent" {
   }
 
   export interface ExtensionUIContext {
-    select(title: string, options: string[]): Promise<string | undefined>;
-    confirm(title: string, message: string): Promise<boolean>;
+    select(title: string, options: string[], options?: { signal?: AbortSignal; timeout?: number }): Promise<string | undefined>;
+    confirm(title: string, message: string, options?: { signal?: AbortSignal; timeout?: number }): Promise<boolean>;
     notify(message: string, type?: "info" | "warning" | "error"): void;
     setEditorText(text: string): void;
   }
@@ -69,6 +69,7 @@ declare module "@step-harness/coding-agent" {
   export interface ExtensionContext {
     cwd: string;
     isIdle(): boolean;
+    abort(): void;
     sessionManager: SessionManager;
     ui: ExtensionUIContext;
     model?: AvailableModel;
@@ -121,6 +122,10 @@ declare module "@step-harness/coding-agent" {
     registerCommand(name: string, command: {
       description: string;
       handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> | void;
+    }): void;
+    registerShortcut(shortcut: string, options: {
+      description: string;
+      handler: (ctx: ExtensionCommandContext) => Promise<void> | void;
     }): void;
     registerProvider(id: string, config: {
       name: string;

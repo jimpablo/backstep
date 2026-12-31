@@ -1,8 +1,10 @@
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@step-harness/coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionEntry } from "@step-harness/coding-agent";
 import { createAttemptRunner, restoreState } from "./attempts.js";
+import { runAttemptLoop } from "./attempt-loop.js";
 import { runCheck } from "./checks.js";
 import { diagnose, type Candidate } from "./diagnosis.js";
+import { skippedNotice } from "./notices.js";
 import {
   captureSnapshot,
   InvalidSnapshotError,
@@ -16,7 +18,6 @@ import {
   SnapshotLimitError,
   type FileChange,
   type FileSnapshot,
-  type SkipReason,
 } from "./snapshots.js";
 import { collectSteps, type Step } from "./steps.js";
 
@@ -61,23 +62,17 @@ function previewMessage(changes: FileChange[], commandsDropped: boolean, check?:
   if (commandsDropped) {
     lines.push("", "Warning: effects outside the project stay when the dropped Steps ran commands.");
   }
-  if (check) lines.push("", `Check: ${check}`);
+  if (check) {
+    lines.push(
+      "",
+      `Check: ${check}`,
+      "Backstep may run up to 3 Attempts.",
+      "Later Attempts may rewind to a different Step.",
+      "Do not change project files while Backstep is running.",
+      "Stop with Ctrl+Q or /backstep stop.",
+    );
+  }
   return lines.join("\n");
-}
-
-const SKIP_LABELS: Record<SkipReason, string> = {
-  git: "Git's own data",
-  dependency: "dependency folder",
-  large: "single file over 20 MB",
-  unreadable: "file that could not be read",
-};
-
-function skippedNotice(changes: FileChange[]): string | undefined {
-  const skipped = changes.filter((change) => change.kind === "skipped");
-  if (skipped.length === 0) return undefined;
-  const details = skipped.slice(0, 5).map((change) => `${change.path} (${SKIP_LABELS[change.reason!]})`);
-  const more = skipped.length > 5 ? `; ${skipped.length - 5} more` : "";
-  return `Skipped paths were not restored: ${details.join(", ")}${more}.`;
 }
 
 function snapshotLimitMessage(error: SnapshotLimitError): string {
@@ -90,7 +85,24 @@ export default function backstep(pi: ExtensionAPI): void {
   const unavailableSnapshotParents = new Set<string>();
   let limitNoticeShown = false;
   let commandRunning = false;
+  let activeController: AbortController | undefined;
+  let activeContext: ExtensionCommandContext | undefined;
   const runAttempt = createAttemptRunner(pi);
+
+  function stopBackstep(ctx: ExtensionCommandContext): void {
+    if (!commandRunning || !activeController) {
+      ctx.ui.notify("Backstep is not running. Nothing changed.", "info");
+      return;
+    }
+    activeController.abort();
+    activeContext?.abort();
+    ctx.ui.notify("Backstep is stopping. Restoring everything.", "warning");
+  }
+
+  pi.registerShortcut("ctrl+q", {
+    description: "Stop Backstep and restore everything",
+    handler: (ctx) => stopBackstep(ctx),
+  });
 
   pi.on("input", (event, ctx) => {
     if (!commandRunning || event.source === "extension") return { action: "continue" };
@@ -137,6 +149,10 @@ export default function backstep(pi: ExtensionAPI): void {
   pi.registerCommand("backstep", {
     description: "Go back to a Step you choose and carry on",
     handler: async (args, ctx) => {
+      if (args.trim() === "stop") {
+        stopBackstep(ctx);
+        return;
+      }
       if (commandRunning) {
         ctx.ui.notify("Backstep is already running. Nothing changed.", "warning");
         return;
@@ -146,11 +162,21 @@ export default function backstep(pi: ExtensionAPI): void {
         return;
       }
       commandRunning = true;
+      const controller = new AbortController();
+      activeController = controller;
+      activeContext = ctx;
+      const onAbort = (): void => controller.abort();
+      ctx.signal?.addEventListener("abort", onAbort, { once: true });
+      if (ctx.signal?.aborted) controller.abort();
       try {
       try {
         await pruneAllSnapshots();
       } catch (error) {
         ctx.ui.notify(`Backstep could not remove expired file snapshots: ${String(error)}`, "warning");
+      }
+      if (controller.signal.aborted) {
+        ctx.ui.notify("Backstep stopped. Nothing changed.", "info");
+        return;
       }
 
       const root = snapshotRoot(ctx.cwd, ctx.sessionManager.getSessionId());
@@ -163,7 +189,11 @@ export default function backstep(pi: ExtensionAPI): void {
       let checkOutput: string | undefined;
       if (check) {
         ctx.ui.notify(`Running Check: ${check}`, "info");
-        const result = await runCheck(check, ctx.cwd);
+        const result = await runCheck(check, ctx.cwd, controller.signal);
+        if (result.aborted) {
+          ctx.ui.notify("Backstep stopped. Nothing changed.", "info");
+          return;
+        }
         if (result.exitCode === 0 && !result.timedOut) {
           ctx.ui.notify("Check passed. Backstep stopped before the Diagnosis.", "info");
           return;
@@ -193,7 +223,11 @@ export default function backstep(pi: ExtensionAPI): void {
         return;
       }
       ctx.ui.notify("Backstep is asking Step 5 for a Diagnosis.", "info");
-      const diagnosis = await diagnose(ctx, steps, checkOutput);
+      const diagnosis = await diagnose(ctx, steps, checkOutput, { signal: controller.signal });
+      if (controller.signal.aborted) {
+        ctx.ui.notify("Backstep stopped. Nothing changed.", "info");
+        return;
+      }
       if (diagnosis.kind === "error") {
         ctx.ui.notify(diagnosis.message, diagnosis.severity);
         return;
@@ -219,7 +253,12 @@ export default function backstep(pi: ExtensionAPI): void {
       const selected = await ctx.ui.select(
         title,
         options,
+        { signal: controller.signal },
       );
+      if (controller.signal.aborted) {
+        ctx.ui.notify("Backstep stopped. Nothing changed.", "info");
+        return;
+      }
       if (selected === undefined || selected === "Cancel") {
         ctx.ui.notify("Backstep cancelled. Nothing changed.", "info");
         return;
@@ -254,7 +293,12 @@ export default function backstep(pi: ExtensionAPI): void {
       const confirmed = await ctx.ui.confirm(
         "Rewind conversation and files?",
         previewMessage(changes, commandsDropped, check),
+        { signal: controller.signal },
       );
+      if (controller.signal.aborted) {
+        ctx.ui.notify("Backstep stopped. Nothing changed.", "info");
+        return;
+      }
       if (!confirmed) {
         ctx.ui.notify("Backstep cancelled. Nothing changed.", "info");
         return;
@@ -274,6 +318,26 @@ export default function backstep(pi: ExtensionAPI): void {
       const previousLeaf = ctx.sessionManager.getLeafId();
       if (!previousLeaf) {
         ctx.ui.notify("Backstep could not find the current conversation branch. Nothing changed.", "error");
+        return;
+      }
+      if (controller.signal.aborted) {
+        ctx.ui.notify("Backstep stopped. Nothing changed.", "info");
+        return;
+      }
+
+      if (check) {
+        await runAttemptLoop({
+          ctx,
+          runAttempt,
+          steps,
+          initialCandidates: diagnosis.candidates,
+          selectedCandidate: candidate,
+          check,
+          restoreSnapshot,
+          previousLeaf,
+          signal: controller.signal,
+          unavailable,
+        });
         return;
       }
 
@@ -302,32 +366,10 @@ export default function backstep(pi: ExtensionAPI): void {
         pi.sendUserMessage(`${REWIND_NOTICE}\n${candidate.hint}`, { source: "extension" });
         return;
       }
-      try {
-        const result = await runAttempt(ctx, {
-          hint: `${REWIND_NOTICE}\n${candidate.hint}`,
-          check,
-          restoreSnapshot,
-          previousLeaf,
-        });
-        if (result.kind === "passed") {
-          ctx.ui.notify("Check passed. Backstep kept the new conversation and files.", "info");
-        } else if (result.kind === "failed") {
-          const restored = result.restoreError
-            ? `Backstep could not fully restore everything: ${result.restoreError}`
-            : "Backstep restored the conversation and files to just after you confirmed.";
-          const reason = result.reason === "stopped"
-            ? "Backstep stopped during the Attempt."
-            : `Attempt failed: ${result.detail}`;
-          ctx.ui.notify(`${reason} ${restored}`, result.restoreError ? "error" : "warning");
-        }
-      } catch (error) {
-        const restoreError = await restoreState(ctx, restoreSnapshot, previousLeaf);
-        ctx.ui.notify(
-          `Attempt failed: ${String(error)}. ${restoreError ?? "Backstep restored the conversation and files to just after you confirmed."}`,
-          restoreError ? "error" : "warning",
-        );
-      }
       } finally {
+        ctx.signal?.removeEventListener("abort", onAbort);
+        activeController = undefined;
+        activeContext = undefined;
         commandRunning = false;
       }
     },

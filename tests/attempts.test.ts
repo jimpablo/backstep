@@ -45,6 +45,14 @@ async function chooseAndConfirm(client: RpcClient, beforeCommand: number) {
   return { selection, confirmation };
 }
 
+async function noticeMatching(client: RpcClient, pattern: RegExp, after: number) {
+  return client.waitFor(
+    (frame) => frame.type === "extension_ui_request" && frame.method === "notify"
+      && client.frames.indexOf(frame) > after && pattern.test(frame.message ?? ""),
+    `notice matching ${pattern}`,
+  );
+}
+
 async function waitForFile(path: string): Promise<void> {
   const deadline = Date.now() + 2_000;
   while (Date.now() < deadline) {
@@ -218,8 +226,7 @@ test("a passing Attempt keeps the new conversation and files", async (t) => {
 
   const beforeCommand = await sendBackstep(client, 'test "$(cat state.txt)" = fixed');
   const { confirmation } = await chooseAndConfirm(client, beforeCommand);
-  const notice = await client.nextUi("notify", client.frames.indexOf(confirmation));
-  assert.match(notice.message!, /Check passed/i);
+  await noticeMatching(client, /Check passed/i, client.frames.indexOf(confirmation));
   await commandDone(client, beforeCommand);
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "fixed");
@@ -245,8 +252,7 @@ test("a failing Attempt restores the conversation and the user's file edits", as
 
   const beforeCommand = await sendBackstep(client, 'test "$(cat state.txt)" = fixed');
   const { confirmation } = await chooseAndConfirm(client, beforeCommand);
-  const notice = await client.nextUi("notify", client.frames.indexOf(confirmation));
-  assert.match(notice.message!, /Check failed.*restored/i);
+  await noticeMatching(client, /Check failed.*restored/i, client.frames.indexOf(confirmation));
   await commandDone(client, beforeCommand);
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
@@ -274,8 +280,7 @@ test("Restore keeps file edits made while Diagnosis and confirmation are open", 
   await writeFile(join(project, "state.txt"), "after confirm\n");
   await writeFile(join(project, "new.txt"), "new after confirm\n");
   client.respondUi(confirmation, { confirmed: true });
-  const notice = await client.nextUi("notify", client.frames.indexOf(confirmation));
-  assert.match(notice.message!, /restored.*just after you confirmed/i);
+  await noticeMatching(client, /restored.*just after you confirmed/i, client.frames.indexOf(confirmation));
   await commandDone(client, beforeCommand);
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "after confirm\n");
@@ -322,8 +327,7 @@ test("stopping the Attempt restores everything", async (t) => {
   const { confirmation } = await chooseAndConfirm(client, beforeCommand);
   await model.waitForRequests(4);
   await client.command("abort");
-  const notice = await client.nextUi("notify", client.frames.indexOf(confirmation));
-  assert.match(notice.message!, /stopped.*restored/i);
+  await noticeMatching(client, /stopped.*restored/i, client.frames.indexOf(confirmation));
   await commandDone(client, beforeCommand);
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
@@ -351,8 +355,7 @@ test("a hanging Check times out, stops its child and restores everything", async
     'if [ -f attempt-started ]; then sleep 5 & echo $! > "$HOME/child.pid"; wait; else exit 1; fi',
   );
   const { confirmation } = await chooseAndConfirm(client, beforeCommand);
-  const notice = await client.nextUi("notify", client.frames.indexOf(confirmation));
-  assert.match(notice.message!, /timed out.*restored/i);
+  await noticeMatching(client, /timed out.*restored/i, client.frames.indexOf(confirmation));
   await commandDone(client, beforeCommand);
 
   const pid = Number(await readFile(join(home, "child.pid"), "utf8"));
@@ -378,8 +381,7 @@ test("an Attempt crash restores everything and reports it", async (t) => {
 
   const beforeCommand = await sendBackstep(client, "false");
   const { confirmation } = await chooseAndConfirm(client, beforeCommand);
-  const notice = await client.nextUi("notify", client.frames.indexOf(confirmation));
-  assert.match(notice.message!, /Attempt failed.*restored/i);
+  await noticeMatching(client, /Attempt 1 of 3 failed.*Attempt crashed.*restored/i, client.frames.indexOf(confirmation));
   await commandDone(client, beforeCommand);
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
@@ -402,9 +404,7 @@ test("an Agent that never starts restores everything after the startup timeout",
 
   const beforeCommand = await sendBackstep(client, "false");
   const { confirmation } = await chooseAndConfirm(client, beforeCommand);
-  const notice = await client.nextUi("notify", client.frames.indexOf(confirmation));
-  assert.match(notice.message!, /did not start|never started|start.*timed out/i);
-  assert.match(notice.message!, /restored/i);
+  await noticeMatching(client, /did not start.*restored/i, client.frames.indexOf(confirmation));
   await commandDone(client, beforeCommand);
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
@@ -447,10 +447,8 @@ test("Restore keeps a new oversized file and reports it", async (t) => {
   client.respondUi(selection, { value: selection.options![0] });
   const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
   client.respondUi(confirmation, { confirmed: true });
-  const skippedNotice = await client.nextUi("notify", client.frames.indexOf(confirmation));
-  assert.match(skippedNotice.message!, /Skipped paths were not restored/i);
-  const notice = await client.nextUi("notify", client.frames.indexOf(skippedNotice));
-  assert.match(notice.message!, /Check failed.*not restored/i);
+  const skippedNotice = await noticeMatching(client, /Skipped paths were not restored/i, client.frames.indexOf(confirmation));
+  await noticeMatching(client, /Check failed.*not restored/i, client.frames.indexOf(skippedNotice));
   await commandDone(client, beforeCommand);
   assert.equal((await stat(join(project, "new-large.bin"))).size, 20 * 1024 * 1024 + 1);
 });
@@ -476,8 +474,7 @@ test("Restore reports an unreadable file instead of claiming success", async (t)
   client.respondUi(selection, { value: selection.options![0] });
   const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
   client.respondUi(confirmation, { confirmed: true });
-  const notice = await client.nextUi("notify", client.frames.indexOf(selection));
-  assert.match(notice.message!, /Check failed.*unreadable.*not restored/i);
+  await noticeMatching(client, /Check failed.*unreadable.*not restored/i, client.frames.indexOf(selection));
   await commandDone(client, beforeCommand);
   await chmod(join(project, "state.txt"), 0o600);
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "after");
@@ -504,8 +501,7 @@ test("Restore rewinds a covered file that became oversized", async (t) => {
   client.respondUi(selection, { value: selection.options![0] });
   const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
   client.respondUi(confirmation, { confirmed: true });
-  const notice = await client.nextUi("notify", client.frames.indexOf(selection));
-  assert.match(notice.message!, /Check failed.*restored/i);
+  await noticeMatching(client, /Check failed.*restored/i, client.frames.indexOf(selection));
   await commandDone(client, beforeCommand);
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "before\n");
 });
@@ -533,8 +529,7 @@ test("a second Backstep command cannot interrupt a running Attempt", async (t) =
   client.send("prompt", { message: "/backstep true" });
   const secondNotice = await client.nextUi("notify", secondCommand);
   assert.match(secondNotice.message!, /already running|in progress/i);
-  const firstNotice = await client.nextUi("notify", client.frames.indexOf(secondNotice));
-  assert.match(firstNotice.message!, /Check failed.*restored/i);
+  await noticeMatching(client, /Check failed.*restored/i, client.frames.indexOf(secondNotice));
   await commandDone(client, beforeCommand);
 });
 
@@ -545,6 +540,7 @@ test("new RPC input is blocked while Backstep owns the project", async (t) => {
     diagnosis("printf broken > state.txt"),
     { type: "tool", name: "bash", arguments: { command: "touch attempt-started" } },
     { type: "text", text: "Rewound branch finished" },
+    diagnosis("printf broken > state.txt"),
   ], [], async (directory) => {
     await writeFile(join(directory, "state.txt"), "before\n");
   });
@@ -560,13 +556,11 @@ test("new RPC input is blocked while Backstep owns the project", async (t) => {
   await waitForFile(join(project, "check-started"));
   const blocked = await client.command("prompt", { message: "Change the project during Check." });
   assert.equal(blocked.success, true);
-  const notice = await client.nextUi("notify", client.frames.indexOf(confirmation));
-  assert.match(notice.message!, /Backstep is running.*try again later/i);
-  const failure = await client.nextUi("notify", client.frames.indexOf(notice));
-  assert.match(failure.message!, /Check failed.*restored/i);
+  const notice = await noticeMatching(client, /Backstep is running.*try again later/i, client.frames.indexOf(confirmation));
+  await noticeMatching(client, /Check failed.*restored/i, client.frames.indexOf(notice));
   await commandDone(client, beforeCommand);
 
-  assert.equal(model.requests.length, 5);
+  assert.equal(model.requests.length, 6);
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
 });
 
@@ -586,8 +580,7 @@ test("an extension approval gate still runs during the Attempt", async (t) => {
   const approval = await client.nextUi("select", client.frames.indexOf(confirmation));
   assert.match(approval.title!, /protected command/i);
   client.respondUi(approval, { value: "No" });
-  const notice = await client.nextUi("notify", client.frames.indexOf(approval));
-  assert.match(notice.message!, /Check failed.*restored/i);
+  await noticeMatching(client, /Check failed.*restored/i, client.frames.indexOf(approval));
   await commandDone(client, beforeCommand);
   await assert.rejects(readFile(join(project, "protected.txt")), { code: "ENOENT" });
 });

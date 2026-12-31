@@ -6,6 +6,7 @@ import type {
 } from "@step-harness/coding-agent";
 import { runCheck, type CheckResult } from "./checks.js";
 import { restoreSnapshot, type FileSnapshot } from "./snapshots.js";
+import { collectSteps, conversationText } from "./steps.js";
 
 interface AgentSettledEvent {
   aborted?: boolean;
@@ -13,14 +14,19 @@ interface AgentSettledEvent {
 }
 
 export type AttemptResult =
-  | { kind: "passed" }
-  | { kind: "failed"; reason: "check" | "stopped" | "crash"; detail: string; restoreError?: string };
+  | { kind: "passed"; actions: string; checkOutput: string }
+  | {
+      kind: "failed";
+      reason: "check" | "stopped" | "crash";
+      detail: string;
+      actions: string;
+      checkOutput?: string;
+    };
 
 interface AttemptOptions {
   hint: string;
   check: string;
-  restoreSnapshot: FileSnapshot;
-  previousLeaf: string;
+  signal?: AbortSignal;
 }
 
 function lastAssistant(ctx: ExtensionCommandContext): AssistantMessage | undefined {
@@ -64,7 +70,8 @@ export async function restoreState(
 }
 
 export function createAttemptRunner(pi: ExtensionAPI) {
-  let settledWaiter: ((event: AgentSettledEvent) => void) | undefined;
+  type SettledEvent = AgentSettledEvent | { startupTimedOut: true } | { stopped: true };
+  let settledWaiter: ((event: SettledEvent) => void) | undefined;
   let agentStarted = false;
 
   pi.on("agent_start", () => {
@@ -82,17 +89,40 @@ export function createAttemptRunner(pi: ExtensionAPI) {
     options: AttemptOptions,
   ): Promise<AttemptResult> {
     agentStarted = false;
-    const fail = async (reason: "check" | "stopped" | "crash", detail: string): Promise<AttemptResult> => {
-      const restoreError = await restoreState(ctx, options.restoreSnapshot, options.previousLeaf);
-      return { kind: "failed", reason, detail, restoreError };
+    const baseline = new Set(ctx.sessionManager.getBranch().map((entry) => entry.id));
+    const actions = (): string => {
+      const entries = ctx.sessionManager.getBranch()
+        .filter((entry) => !baseline.has(entry.id) && entry.message?.role !== "user");
+      return conversationText(entries, collectSteps(entries), false);
     };
+    const fail = (reason: "check" | "stopped" | "crash", detail: string, checkOutput?: string): AttemptResult => ({
+      kind: "failed",
+      reason,
+      detail,
+      actions: actions(),
+      checkOutput,
+    });
+    if (options.signal?.aborted) return fail("stopped", "Backstep stopped before the Attempt.");
     let startupTimer: NodeJS.Timeout | undefined;
-    const settled = new Promise<AgentSettledEvent | { startupTimedOut: true }>((resolve) => {
+    let removeAbortListener: (() => void) | undefined;
+    let stopRequested = false;
+    const settled = new Promise<SettledEvent>((resolve) => {
       settledWaiter = resolve;
+      const onAbort = (): void => {
+        stopRequested = true;
+        ctx.abort();
+      };
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+      removeAbortListener = () => options.signal?.removeEventListener("abort", onAbort);
       const configured = Number(process.env.BACKSTEP_AGENT_START_TIMEOUT_MS ?? 5_000);
       const timeout = Number.isFinite(configured) && configured > 0 ? configured : 5_000;
       const watch = (): void => {
         startupTimer = setTimeout(() => {
+          if (stopRequested && !agentStarted && ctx.isIdle()) {
+            settledWaiter = undefined;
+            resolve({ stopped: true });
+            return;
+          }
           if (agentStarted) return;
           if (ctx.isIdle()) {
             settledWaiter = undefined;
@@ -110,11 +140,16 @@ export function createAttemptRunner(pi: ExtensionAPI) {
     } catch (error) {
       settledWaiter = undefined;
       clearTimeout(startupTimer);
+      removeAbortListener?.();
       return fail("crash", `Backstep could not start the Attempt: ${String(error)}`);
     }
 
     const event = await settled;
     clearTimeout(startupTimer);
+    removeAbortListener?.();
+    if ("stopped" in event || stopRequested) {
+      return fail("stopped", "Backstep stopped during the Attempt.");
+    }
     if ("startupTimedOut" in event) {
       return fail("crash", "The Agent did not start after the Rewind.");
     }
@@ -123,19 +158,24 @@ export function createAttemptRunner(pi: ExtensionAPI) {
       return fail("stopped", "Backstep stopped during the Attempt.");
     }
     if (event.failure || assistant?.stopReason === "error") {
-      const detail = event.failure?.message ?? assistant?.errorMessage ?? "The Agent failed during the Attempt.";
+      const detail = assistant?.errorMessage ?? event.failure?.message ?? "The Agent failed during the Attempt.";
       return fail("crash", detail);
     }
 
     let check: CheckResult;
     try {
-      check = await runCheck(options.check, ctx.cwd, ctx.signal);
+      check = await runCheck(options.check, ctx.cwd, options.signal);
     } catch (error) {
       return fail("crash", `Backstep could not run the Check: ${String(error)}`);
     }
-    if (check.aborted) return fail("stopped", "Backstep stopped during the Attempt Check.");
-    if (check.exitCode === 0 && !check.timedOut) return { kind: "passed" };
+    const checkOutput = `${check.command}\n${check.output}`.trim();
+    if (check.aborted) return fail("stopped", "Backstep stopped during the Attempt Check.", checkOutput);
+    if (check.exitCode === 0 && !check.timedOut) return { kind: "passed", actions: actions(), checkOutput };
 
-    return fail("check", check.timedOut ? "Check timed out." : `Check failed with exit code ${check.exitCode ?? "unknown"}.`);
+    return fail(
+      "check",
+      check.timedOut ? "Check timed out." : `Check failed with exit code ${check.exitCode ?? "unknown"}.`,
+      checkOutput,
+    );
   };
 }
