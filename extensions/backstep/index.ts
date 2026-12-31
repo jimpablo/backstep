@@ -1,9 +1,9 @@
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionEntry } from "@step-harness/coding-agent";
+import type { AssistantMessage, ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionEntry } from "@step-harness/coding-agent";
 import { createAttemptRunner, restoreState } from "./attempts.js";
-import { runAttemptLoop } from "./attempt-loop.js";
+import { runAttemptLoop, type NextCandidate } from "./attempt-loop.js";
 import { runCheck } from "./checks.js";
-import { diagnose, type Candidate } from "./diagnosis.js";
+import { diagnose, stuckConversationError, type Candidate } from "./diagnosis.js";
 import { skippedNotice } from "./notices.js";
 import {
   captureSnapshot,
@@ -25,6 +25,18 @@ const REWIND_NOTICE = "Backstep put the conversation and project files back.";
 
 interface SelectableStep extends Step {
   snapshot: FileSnapshot;
+}
+
+function parseArgs(args: string): { rule: boolean; check?: string } {
+  const trimmed = args.trim();
+  const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+  const rule = match?.[1] === "--rule";
+  const check = (rule ? match?.[2] : trimmed)?.trim() || undefined;
+  return { rule, check };
+}
+
+function ruleCandidate(step: SelectableStep): Candidate {
+  return { step, quote: "", reason: "Selected by rule.", hint: "" };
 }
 
 function assistantParent(entries: SessionEntry[]): string | undefined {
@@ -185,7 +197,53 @@ export default function backstep(pi: ExtensionAPI): void {
         return;
       }
 
-      const check = args.trim() || undefined;
+      const { rule, check } = parseArgs(args);
+      const loadSteps = async () => {
+        const allEntries = ctx.sessionManager.getEntries();
+        const branch = ctx.sessionManager.getBranch();
+        const branchIds = new Set(branch.map((entry) => entry.id));
+        const steps = collectSteps(allEntries.filter((entry) => branchIds.has(entry.id)));
+        let unavailable = 0;
+        for (const step of steps) {
+          try {
+            step.snapshot = await loadSnapshot(root, step.parentId, ctx.cwd);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !(error instanceof InvalidSnapshotError)) throw error;
+            unavailable++;
+          }
+        }
+        return { branch, steps, unavailable };
+      };
+
+      let steps!: Step[];
+      let unavailable!: number;
+      let candidate!: Candidate;
+      let initialCandidates!: Candidate[];
+      let nextCandidate!: NextCandidate;
+      if (rule) {
+        const loaded = await loadSteps();
+        const { branch, steps: loadedSteps } = loaded;
+        steps = loadedSteps;
+        unavailable = loaded.unavailable;
+        const assistants = branch
+          .filter((entry) => entry.type === "message" && entry.message?.role === "assistant")
+          .map((entry) => entry.message as AssistantMessage);
+        const selectedStep = stuckConversationError(assistants) !== undefined
+          ? steps.at(-1)
+          : [...steps].reverse().find((step) => step.error);
+        if (!selectedStep) {
+          ctx.ui.notify("The rule does not apply: no Step raised an error. Nothing changed.", "warning");
+          return;
+        }
+        if (!selectedStep.snapshot) {
+          ctx.ui.notify(`The rule does not apply: Step ${selectedStep.number} has no file snapshot. Nothing changed.`, "warning");
+          return;
+        }
+        candidate = ruleCandidate(selectedStep as SelectableStep);
+        initialCandidates = [candidate];
+        nextCandidate = async () => ({ candidate });
+      }
+
       let checkOutput: string | undefined;
       if (check) {
         ctx.ui.notify(`Running Check: ${check}`, "info");
@@ -195,84 +253,91 @@ export default function backstep(pi: ExtensionAPI): void {
           return;
         }
         if (result.exitCode === 0 && !result.timedOut) {
-          ctx.ui.notify("Check passed. Backstep stopped before the Diagnosis.", "info");
+          ctx.ui.notify(`Check passed. Backstep stopped before the ${rule ? "Rewind" : "Diagnosis"}.`, "info");
           return;
         }
         checkOutput = `${result.command}\n${result.output}`.trim();
       }
 
-      const allEntries = ctx.sessionManager.getEntries();
-      const branchIds = new Set(ctx.sessionManager.getBranch().map((entry) => entry.id));
-      const steps = collectSteps(allEntries.filter((entry) => branchIds.has(entry.id)));
-      if (steps.length === 0) {
-        ctx.ui.notify("Backstep found no Step to go back to. Nothing changed.", "warning");
-        return;
-      }
-
-      let unavailable = 0;
-      for (const step of steps) {
-        try {
-          step.snapshot = await loadSnapshot(root, step.parentId, ctx.cwd);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !(error instanceof InvalidSnapshotError)) throw error;
-          unavailable++;
+      if (!rule) {
+        const loaded = await loadSteps();
+        steps = loaded.steps;
+        unavailable = loaded.unavailable;
+        if (steps.length === 0) {
+          ctx.ui.notify("Backstep found no Step to go back to. Nothing changed.", "warning");
+          return;
         }
-      }
-      if (!steps.some((step) => step.snapshot)) {
-        ctx.ui.notify("Backstep found no Step with a file snapshot. Nothing changed.", "warning");
-        return;
-      }
-      ctx.ui.notify("Backstep is asking Step 5 for a Diagnosis.", "info");
-      const diagnosis = await diagnose(ctx, steps, checkOutput, { signal: controller.signal });
-      if (controller.signal.aborted) {
-        ctx.ui.notify("Backstep stopped. Nothing changed.", "info");
-        return;
-      }
-      if (diagnosis.kind === "error") {
-        ctx.ui.notify(diagnosis.message, diagnosis.severity);
-        return;
-      }
+        if (!steps.some((step) => step.snapshot)) {
+          ctx.ui.notify("Backstep found no Step with a file snapshot. Nothing changed.", "warning");
+          return;
+        }
+        ctx.ui.notify("Backstep is asking Step 5 for a Diagnosis.", "info");
+        const diagnosis = await diagnose(ctx, steps, checkOutput, { signal: controller.signal });
+        if (controller.signal.aborted) {
+          ctx.ui.notify("Backstep stopped. Nothing changed.", "info");
+          return;
+        }
+        if (diagnosis.kind === "error") {
+          ctx.ui.notify(diagnosis.message, diagnosis.severity);
+          return;
+        }
 
-      const shortenQuote = (quote: string): string => {
-        const text = quote.replace(/\s+/g, " ").trim();
-        return text.length > 180 ? `${text.slice(0, 177)}...` : text;
-      };
-      const candidateOption = (candidate: Candidate): string => `Step ${candidate.step.number}`;
-      const candidateDetails = diagnosis.candidates.map((candidate) => [
-        candidate.step.label,
-        `Quote: ${shortenQuote(candidate.quote)}`,
-        `Reason: ${candidate.reason}`,
-      ].join("\n")).join("\n\n");
-      const carryOn = diagnosis.verdict === "continue"
-        ? ["Carry on with this Hint"]
-        : [];
-      const options = [...carryOn, ...diagnosis.candidates.map(candidateOption), "Cancel"];
-      const title = diagnosis.verdict === "continue"
-        ? `Carry on or go back to a Step?\n\nHint: ${diagnosis.candidates[0].hint}\n\n${candidateDetails}`
-        : `Go back to which Step?\n\n${candidateDetails}`;
-      const selected = await ctx.ui.select(
-        title,
-        options,
-        { signal: controller.signal },
-      );
-      if (controller.signal.aborted) {
-        ctx.ui.notify("Backstep stopped. Nothing changed.", "info");
-        return;
-      }
-      if (selected === undefined || selected === "Cancel") {
-        ctx.ui.notify("Backstep cancelled. Nothing changed.", "info");
-        return;
-      }
+        const shortenQuote = (quote: string): string => {
+          const text = quote.replace(/\s+/g, " ").trim();
+          return text.length > 180 ? `${text.slice(0, 177)}...` : text;
+        };
+        const candidateOption = (candidate: Candidate): string => `Step ${candidate.step.number}`;
+        const candidateDetails = diagnosis.candidates.map((candidate) => [
+          candidate.step.label,
+          `Quote: ${shortenQuote(candidate.quote)}`,
+          `Reason: ${candidate.reason}`,
+        ].join("\n")).join("\n\n");
+        const carryOn = diagnosis.verdict === "continue"
+          ? ["Carry on with this Hint"]
+          : [];
+        const options = [...carryOn, ...diagnosis.candidates.map(candidateOption), "Cancel"];
+        const title = diagnosis.verdict === "continue"
+          ? `Carry on or go back to a Step?\n\nHint: ${diagnosis.candidates[0].hint}\n\n${candidateDetails}`
+          : `Go back to which Step?\n\n${candidateDetails}`;
+        const selected = await ctx.ui.select(
+          title,
+          options,
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) {
+          ctx.ui.notify("Backstep stopped. Nothing changed.", "info");
+          return;
+        }
+        if (selected === undefined || selected === "Cancel") {
+          ctx.ui.notify("Backstep cancelled. Nothing changed.", "info");
+          return;
+        }
 
-      if (carryOn.length > 0 && selected === options[0]) {
-        pi.sendUserMessage(diagnosis.candidates[0].hint, { source: "extension" });
-        ctx.ui.notify("Backstep kept the current conversation and files.", "info");
-        return;
-      }
-      const candidate = diagnosis.candidates.find((item) => candidateOption(item) === selected);
-      if (!candidate) {
-        ctx.ui.notify("Backstep cancelled. Nothing changed.", "info");
-        return;
+        if (carryOn.length > 0 && selected === options[0]) {
+          pi.sendUserMessage(diagnosis.candidates[0].hint, { source: "extension" });
+          ctx.ui.notify("Backstep kept the current conversation and files.", "info");
+          return;
+        }
+        const selectedCandidate = diagnosis.candidates.find((item) => candidateOption(item) === selected);
+        if (!selectedCandidate) {
+          ctx.ui.notify("Backstep cancelled. Nothing changed.", "info");
+          return;
+        }
+        candidate = selectedCandidate;
+        initialCandidates = diagnosis.candidates;
+        nextCandidate = async ({ number, attempts, unusedCandidates, isUsed, signal }) => {
+          ctx.ui.notify(`Backstep is asking Step 5 for Attempt ${number} of 3.`, "info");
+          const nextDiagnosis = await diagnose(ctx, steps, undefined, {
+            signal,
+            attempts,
+            unusedCandidates,
+          });
+          if (nextDiagnosis.kind === "diagnosis") {
+            const fromDiagnosis = nextDiagnosis.candidates.find((item) => !isUsed(item));
+            return { candidates: nextDiagnosis.candidates, candidate: fromDiagnosis ?? unusedCandidates[0] };
+          }
+          return { candidate: unusedCandidates[0] };
+        };
       }
       const step = candidate.step as SelectableStep;
       let changes: FileChange[];
@@ -292,7 +357,9 @@ export default function backstep(pi: ExtensionAPI): void {
       const commandsDropped = steps.slice(steps.indexOf(step)).some((candidate) => candidate.command);
       const confirmed = await ctx.ui.confirm(
         "Rewind conversation and files?",
-        previewMessage(changes, commandsDropped, check),
+        rule
+          ? [`Selected by rule: ${step.label}`, "", previewMessage(changes, commandsDropped, check)].join("\n")
+          : previewMessage(changes, commandsDropped, check),
         { signal: controller.signal },
       );
       if (controller.signal.aborted) {
@@ -330,8 +397,9 @@ export default function backstep(pi: ExtensionAPI): void {
           ctx,
           runAttempt,
           steps,
-          initialCandidates: diagnosis.candidates,
+          initialCandidates,
           selectedCandidate: candidate,
+          nextCandidate,
           check,
           restoreSnapshot,
           previousLeaf,
@@ -363,7 +431,7 @@ export default function backstep(pi: ExtensionAPI): void {
         ctx.ui.notify(`${unavailable} Step${unavailable === 1 ? "" : "s"} without a file snapshot could not be chosen.`, "warning");
       }
       if (!check) {
-        pi.sendUserMessage(`${REWIND_NOTICE}\n${candidate.hint}`, { source: "extension" });
+        pi.sendUserMessage(candidate.hint ? `${REWIND_NOTICE}\n${candidate.hint}` : REWIND_NOTICE, { source: "extension" });
         return;
       }
       } finally {

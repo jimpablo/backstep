@@ -1,6 +1,6 @@
 import type { ExtensionCommandContext } from "@step-harness/coding-agent";
 import { restoreState, type AttemptResult } from "./attempts.js";
-import { classifyAgentFailure, diagnose, type AttemptFeedback, type Candidate } from "./diagnosis.js";
+import { classifyAgentFailure, type AttemptFeedback, type Candidate } from "./diagnosis.js";
 import { skippedNotice } from "./notices.js";
 import { rewindSnapshot, type FileChange, type FileSnapshot } from "./snapshots.js";
 import type { Step } from "./steps.js";
@@ -12,12 +12,24 @@ type RunAttempt = (
   options: { hint: string; check: string; signal?: AbortSignal },
 ) => Promise<AttemptResult>;
 
+export interface NextCandidateContext {
+  number: number;
+  attempts: AttemptFeedback[];
+  unusedCandidates: Candidate[];
+  isUsed: (candidate: Candidate) => boolean;
+  signal: AbortSignal;
+}
+
+export type NextCandidateResult = { candidate?: Candidate; candidates?: Candidate[] };
+export type NextCandidate = (context: NextCandidateContext) => Promise<NextCandidateResult>;
+
 interface AttemptLoopOptions {
   ctx: ExtensionCommandContext;
   runAttempt: RunAttempt;
   steps: Step[];
   initialCandidates: Candidate[];
   selectedCandidate: Candidate;
+  nextCandidate: NextCandidate;
   check: string;
   restoreSnapshot: FileSnapshot;
   previousLeaf: string;
@@ -50,6 +62,7 @@ export async function runAttemptLoop(options: AttemptLoopOptions): Promise<void>
     steps,
     initialCandidates,
     selectedCandidate,
+    nextCandidate,
     check,
     restoreSnapshot,
     previousLeaf,
@@ -79,21 +92,19 @@ export async function runAttemptLoop(options: AttemptLoopOptions): Promise<void>
 
     if (number > 1) {
       const unused = candidatePool.filter((item) => !used.has(candidateKey(item)));
-      ctx.ui.notify(`Backstep is asking Step 5 for Attempt ${number} of 3.`, "info");
-      const diagnosis = await diagnose(ctx, steps, undefined, {
-        signal,
+      const next = await nextCandidate({
+        number,
         attempts,
         unusedCandidates: unused,
+        isUsed: (item) => used.has(candidateKey(item)),
+        signal,
       });
       if (signal.aborted) {
         stopWithSummary("Backstep stopped. Everything is unchanged.");
         return;
       }
-      if (diagnosis.kind === "diagnosis") candidatePool.push(...diagnosis.candidates);
-      const fromDiagnosis = diagnosis.kind === "diagnosis"
-        ? diagnosis.candidates.find((item) => !used.has(candidateKey(item)))
-        : undefined;
-      candidate = fromDiagnosis ?? unused[0];
+      if (next.candidates) candidatePool.push(...next.candidates);
+      candidate = next.candidate ?? unused[0];
       if (!candidate) {
         stopWithSummary(`Backstep could not find an unused Candidate for Attempt ${number} of 3. Everything is unchanged.`);
         return;
@@ -150,7 +161,7 @@ export async function runAttemptLoop(options: AttemptLoopOptions): Promise<void>
     let result: AttemptResult;
     try {
       result = await runAttempt(ctx, {
-        hint: `${REWIND_NOTICE}\n${candidate.hint}`,
+        hint: candidate.hint ? `${REWIND_NOTICE}\n${candidate.hint}` : REWIND_NOTICE,
         check,
         signal,
       });

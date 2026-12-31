@@ -69,7 +69,7 @@ export function classifyAgentFailure(message: string): "transient" | "conversati
   return "other";
 }
 
-function stuckConversationError(entries: AssistantMessage[]): string | undefined {
+export function stuckConversationError(entries: AssistantMessage[]): string | undefined {
   const last = entries.at(-1);
   if (!last || last.stopReason !== "error") return undefined;
   const error = String(last.errorMessage ?? "");

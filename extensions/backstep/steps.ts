@@ -7,6 +7,7 @@ export interface Step {
   parentId: string;
   label: string;
   command: boolean;
+  error: boolean;
   snapshot?: FileSnapshot;
   quoteTexts: string[];
   requestText: string;
@@ -89,6 +90,10 @@ export function collectSteps(entries: SessionEntry[]): Step[] {
       const resultText = result ? contentText(result.content) : "";
       const number = steps.length + 1;
       const exitCode = result?.details?.execution?.exitCode;
+      const timedOut = result?.details?.execution?.timedOut === true;
+      const error = result?.isError === true
+        || (typeof exitCode === "number" && exitCode !== 0)
+        || timedOut;
       const resultStatus = result?.isError
         ? " (error)"
         : typeof exitCode === "number" && exitCode !== 0 ? ` (exit ${exitCode})` : "";
@@ -98,6 +103,7 @@ export function collectSteps(entries: SessionEntry[]): Step[] {
         parentId: entry.parentId,
         label: `Step ${number}: ${toolCall.name} — ${toolSummary(toolCall)}`,
         command: isCommandTool(toolCall.name),
+        error,
         quoteTexts: [toolCall.name, ...argumentsList, ...resultParts].filter(Boolean),
         requestText: [
           `Step ${number}: ${toolCall.name}`,
