@@ -3,6 +3,7 @@ import type { FileSnapshot } from "./snapshots.js";
 
 export interface Step {
   number: number;
+  entryId: string;
   parentId: string;
   label: string;
   command: boolean;
@@ -15,9 +16,10 @@ const MAX_FIELD_LENGTH = 1_200;
 
 function shorten(value: string): string {
   const text = value.replace(/\s+/g, " ").trim();
-  return text.length > MAX_FIELD_LENGTH
-    ? `${text.slice(0, MAX_FIELD_LENGTH)} [shortened]`
-    : text;
+  if (text.length <= MAX_FIELD_LENGTH) return text;
+  const marker = " [shortened] ";
+  const kept = Math.floor((MAX_FIELD_LENGTH - marker.length) / 2);
+  return `${text.slice(0, kept)}${marker}${text.slice(-kept)}`;
 }
 
 function contentParts(content: unknown): string[] {
@@ -89,6 +91,7 @@ export function collectSteps(entries: SessionEntry[]): Step[] {
       const number = steps.length + 1;
       steps.push({
         number,
+        entryId: entry.id,
         parentId: entry.parentId,
         label: `Step ${number}: ${toolCall.name} — ${toolSummary(toolCall)}`,
         command: isCommandTool(toolCall.name),
@@ -106,6 +109,12 @@ export function collectSteps(entries: SessionEntry[]): Step[] {
 
 export function conversationText(entries: SessionEntry[], steps: Step[]): string {
   const messages: string[] = [];
+  const stepsByEntry = new Map<string, Step[]>();
+  for (const step of steps) {
+    const entrySteps = stepsByEntry.get(step.entryId) ?? [];
+    entrySteps.push(step);
+    stepsByEntry.set(step.entryId, entrySteps);
+  }
   for (const entry of entries) {
     if (entry.type !== "message") continue;
     const message = entry.message;
@@ -114,8 +123,10 @@ export function conversationText(entries: SessionEntry[], steps: Step[]): string
     } else if (message?.role === "assistant") {
       const text = contentText(message.content);
       if (text) messages.push(`Assistant: ${shorten(text)}`);
+      messages.push(...(stepsByEntry.get(entry.id) ?? []).map((step) => step.snapshot
+        ? step.requestText
+        : `${step.requestText}\nCannot be selected: no file snapshot.`));
     }
   }
-  messages.push(...steps.map((step) => step.requestText));
   return messages.join("\n\n");
 }

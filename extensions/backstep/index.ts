@@ -193,13 +193,8 @@ export default function backstep(pi: ExtensionAPI): void {
           unavailable++;
         }
       }
-      const available = steps.filter((step): step is SelectableStep => Boolean(step.snapshot));
-      if (available.length === 0) {
-        ctx.ui.notify("Backstep found no Step with a file snapshot. Nothing changed.", "warning");
-        return;
-      }
-
-      const diagnosis = await diagnose(ctx, available, checkOutput);
+      ctx.ui.notify("Backstep is asking Step 5 for a Diagnosis.", "info");
+      const diagnosis = await diagnose(ctx, steps, checkOutput);
       if (diagnosis.kind === "error") {
         ctx.ui.notify(diagnosis.message, diagnosis.severity);
         return;

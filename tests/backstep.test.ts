@@ -440,13 +440,15 @@ test("a project that grows past the scan limit gets a notice instead of an exten
   );
 });
 
-test("a Step without a snapshot cannot be chosen", async (t) => {
-  const { client, home } = await startBackstep(t, [
+test("a Step without a snapshot is described and its Candidate is dropped", async (t) => {
+  const { client, home, model } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf first" } },
     { type: "tool", name: "bash", arguments: { command: "printf second" } },
     { type: "text", text: "Original branch finished" },
-    diagnosis([{ step: 2, quote: "printf second" }]),
-    { type: "text", text: "Rewound branch continued" },
+    diagnosis([
+      { step: 1, quote: "printf first" },
+      { step: 2, quote: "printf second" },
+    ]),
   ]);
   await client.command("prompt", { message: "Please inspect the project." });
   await client.settledAfter(-1);
@@ -465,8 +467,12 @@ test("a Step without a snapshot cannot be chosen", async (t) => {
   const beforeCommand = client.frames.length - 1;
   client.send("prompt", { message: "/backstep" });
   const selection = await client.nextUi("select", beforeCommand);
+  const request = JSON.stringify(model.requests.at(-1)!.messages);
+  assert.match(request, /Step 1/);
+  assert.match(request, /cannot be selected|unavailable/i);
   assert.equal(selection.options!.length, 2);
   assert.match(selection.options![0], /Step 2/);
+  assert.equal(model.requests.length, 4);
   client.respondUi(selection, { cancelled: true });
 });
 

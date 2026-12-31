@@ -38,6 +38,25 @@ const candidate = (step: number, quote: string, hint = `Hint for Step ${step}`):
   hint,
 });
 
+test("Diagnosis notifies the user before asking Step 5", async (t) => {
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf first" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([candidate(1, "printf first")]),
+  ]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await command(client);
+  const notice = await client.nextUi("notify", beforeCommand);
+  assert.match(notice.message!, /asking Step 5|Step 5.*Diagnosis/i);
+  assert.equal(notice.notifyType, "info");
+  const selection = await client.nextUi("select", client.frames.indexOf(notice));
+  assert.equal(model.requests.length, 3);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
+});
+
 test("Diagnosis preselects the first Candidate and offers two alternatives and cancel", async (t) => {
   const hint = "Backstep rewound the conversation and files. Do not repeat the first command.";
   const { client, model } = await startBackstep(t, [
@@ -202,6 +221,62 @@ test("an invalid request error marks the Conversation as Stuck", async (t) => {
   await client.settledAfter(client.frames.indexOf(selection));
 });
 
+test("Diagnosis keeps messages and Steps in chronological order", async (t) => {
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf first" } },
+    { type: "text", text: "After first" },
+    { type: "tool", name: "bash", arguments: { command: "printf second" } },
+    { type: "text", text: "After second" },
+    diagnosis([candidate(2, "printf second")]),
+  ]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+  const beforeSecond = client.frames.length - 1;
+  await client.command("prompt", { message: "Continue." });
+  await client.settledAfter(beforeSecond);
+
+  const beforeCommand = await command(client);
+  const selection = await client.nextUi("select", beforeCommand);
+  const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
+  const request = messages.find((message) => message.role === "user")!.content;
+  const firstStep = request.indexOf("Step 1:");
+  const afterFirst = request.indexOf("Assistant: After first");
+  const secondUser = request.indexOf("User: Continue.");
+  const secondStep = request.indexOf("Step 2:");
+  const afterSecond = request.indexOf("Assistant: After second");
+  assert.ok(firstStep > 0 && firstStep < afterFirst);
+  assert.ok(afterFirst < secondUser && secondUser < secondStep);
+  assert.ok(secondStep < afterSecond);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
+});
+
+test("a Stuck Conversation includes the API error text in the Diagnosis request", async (t) => {
+  const errorText = "Bad request: messages[2].content[0].type: Field required\nprovider detail: malformed image";
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf first" } },
+    { type: "text", text: "Original branch finished" },
+    { type: "error", status: 400, message: errorText, errorType: "invalid_request_error" },
+    diagnosis([candidate(1, "printf first")]),
+  ]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+  const beforeFailure = client.frames.length - 1;
+  await client.command("prompt", { message: "Continue." });
+  await client.settledAfter(beforeFailure);
+
+  const beforeCommand = await command(client);
+  const selection = await client.nextUi("select", beforeCommand);
+  const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
+  const request = messages.find((message) => message.role === "user")!.content;
+  assert.match(request, /Stuck Conversation: yes/);
+  assert.match(request, /Bad request: messages\[2\]\.content\[0\]\.type: Field required/);
+  assert.match(request, /provider detail: malformed image/);
+  assert.match(request, /invalid_request_error/);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
+});
+
 for (const failure of [
   { name: "rate limit", status: 429, message: "Rate limit exceeded", errorType: "rate_limit_error" },
   { name: "network fault", status: 502, message: "Network unavailable", errorType: "network_error" },
@@ -256,6 +331,28 @@ test("Diagnosis omits images and shortens long outputs without dropping Steps", 
   await commandDone(client, beforeCommand);
 });
 
+test("long outputs keep their beginning and end", async (t) => {
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: {
+      command: "printf 'BEGIN-'; printf 'MARKER'; head -c 5000 /dev/zero | tr '\\0' x; printf 'END-'; printf 'MARKER'",
+    } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([candidate(1, "BEGIN-MARKER")]),
+  ]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await command(client);
+  const selection = await client.nextUi("select", beforeCommand);
+  const request = JSON.stringify(model.requests.at(-1)!.messages);
+  assert.match(request, /BEGIN-MARKER/);
+  assert.match(request, /END-MARKER/);
+  assert.match(request, /shortened/i);
+  assert.doesNotMatch(request, /x{5000}/);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
+});
+
 test("Candidate quotes are checked against parsed content rather than escaped JSON", async (t) => {
   const { client, model } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf 'quoted \"value\"'" } },
@@ -279,6 +376,25 @@ test("Candidate quotes are checked against parsed content rather than escaped JS
   client.respondUi(selection, { value: selection.options![0] });
   await confirmSelection(client, selection);
   await client.settledAfter(client.frames.indexOf(selection));
+});
+
+test("Candidate quotes ignore whitespace and newline differences", async (t) => {
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf first" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([candidate(1, "printf   \n  first")]),
+    diagnosis([candidate(1, "printf first")]),
+  ]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await command(client);
+  const selection = await client.nextUi("select", beforeCommand);
+  assert.equal(selection.options!.length, 2);
+  assert.match(selection.options![0], /printf/);
+  assert.equal(model.requests.length, 3);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
 });
 
 test("Candidate quotes cannot span separately parsed fields", async (t) => {
@@ -314,7 +430,9 @@ test("Step 5 is asked once more when every Candidate quote is invalid", async (t
   const treeBefore = await client.command("get_tree");
 
   const beforeCommand = await command(client);
-  const notice = await client.nextUi("notify", beforeCommand);
+  const started = await client.nextUi("notify", beforeCommand);
+  assert.match(started.message!, /asking Step 5/i);
+  const notice = await client.nextUi("notify", client.frames.indexOf(started));
   assert.match(notice.message!, /no valid Candidate/i);
   assert.equal(notice.notifyType, "warning");
   await commandDone(client, beforeCommand);
@@ -356,7 +474,9 @@ test("an unreachable Step 5 reports the failure and changes nothing", async (t) 
   const treeBefore = await client.command("get_tree");
 
   const beforeCommand = await command(client);
-  const notice = await client.nextUi("notify", beforeCommand);
+  const started = await client.nextUi("notify", beforeCommand);
+  assert.match(started.message!, /asking Step 5/i);
+  const notice = await client.nextUi("notify", client.frames.indexOf(started));
   assert.match(notice.message!, /Step 5.*could not be reached/i);
   assert.equal(notice.notifyType, "error");
   await commandDone(client, beforeCommand);
@@ -379,7 +499,9 @@ test("a slow Step 5 times out without changing the Conversation", async (t) => {
   const messagesBefore = await client.command("get_messages");
 
   const beforeCommand = await command(client);
-  const notice = await client.nextUi("notify", beforeCommand);
+  const started = await client.nextUi("notify", beforeCommand);
+  assert.match(started.message!, /asking Step 5/i);
+  const notice = await client.nextUi("notify", client.frames.indexOf(started));
   assert.match(notice.message!, /Step 5.*(timed out|could not be reached)/i);
   await commandDone(client, beforeCommand);
 
@@ -396,7 +518,9 @@ test("a missing Step 5 model is reported before calling complete", async (t) => 
   await client.settledAfter(-1);
 
   const beforeCommand = await command(client);
-  const notice = await client.nextUi("notify", beforeCommand);
+  const started = await client.nextUi("notify", beforeCommand);
+  assert.match(started.message!, /asking Step 5/i);
+  const notice = await client.nextUi("notify", client.frames.indexOf(started));
   assert.match(notice.message!, /Step 5.*(not available|not found)/i);
   await commandDone(client, beforeCommand);
 

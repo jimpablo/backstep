@@ -15,7 +15,7 @@ The Hint must say what went wrong and what to avoid, without giving the answer.
 Use "continue" only for a small mistake that can be fixed by more chatting.
 If the Conversation is stuck, you must use "rewind".`;
 
-const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_TIMEOUT_MS = 120_000;
 
 interface RawCandidate {
   step?: unknown;
@@ -40,12 +40,14 @@ export type DiagnosisResult =
   | { kind: "diagnosis"; verdict: "rewind" | "continue"; candidates: Candidate[] }
   | { kind: "error"; message: string; severity: "warning" | "error" };
 
-function isStuckConversation(entries: AssistantMessage[]): boolean {
+function stuckConversationError(entries: AssistantMessage[]): string | undefined {
   const last = entries.at(-1);
-  if (!last || last.stopReason !== "error") return false;
+  if (!last || last.stopReason !== "error") return undefined;
   const error = String(last.errorMessage ?? "");
-  if (/rate.?limit|network|sign.?in|unauthorized|authentication|\b(?:401|403|429|5\d\d)\b/i.test(error)) return false;
-  return /\b400\b|bad request|invalid[_ -]?(?:image|request|argument)|malformed (?:image|request)|field required|messages\[|image.*(?:invalid|malformed|could not be (?:decoded|parsed))|invalid.*image/i.test(error);
+  if (/rate.?limit|network|sign.?in|unauthorized|authentication|\b(?:401|403|429|5\d\d)\b/i.test(error)) return undefined;
+  return /\b400\b|bad request|invalid[_ -]?(?:image|request|argument)|malformed (?:image|request)|field required|messages\[|image.*(?:invalid|malformed|could not be (?:decoded|parsed))|invalid.*image/i.test(error)
+    ? error
+    : undefined;
 }
 
 function parseDiagnosis(text: string): RawDiagnosis {
@@ -69,9 +71,10 @@ function validCandidates(raw: RawDiagnosis, steps: Step[]): Candidate[] {
       || typeof candidate.quote !== "string" || candidate.quote.length === 0
       || typeof candidate.reason !== "string" || candidate.reason.trim().length === 0
       || typeof candidate.hint !== "string" || candidate.hint.trim().length === 0) continue;
-    const quote = candidate.quote;
+    const quote = candidate.quote.replace(/\s+/g, " ").trim();
     const step = steps.find((item) => item.number === candidate.step);
-    if (!step || usedSteps.has(step.number) || !step.quoteTexts.some((text) => text.includes(quote))) continue;
+    if (!quote || !step?.snapshot || usedSteps.has(step.number)
+      || !step.quoteTexts.some((text) => text.replace(/\s+/g, " ").trim().includes(quote))) continue;
     usedSteps.add(step.number);
     candidates.push({
       step,
@@ -97,6 +100,7 @@ async function requestDiagnosis(
   ctx: ExtensionContext,
   transcript: string,
   stuck: boolean,
+  stuckError?: string,
   retry = false,
   checkOutput?: string,
 ): Promise<RawDiagnosis> {
@@ -109,6 +113,7 @@ async function requestDiagnosis(
     ? "\nNo Candidate in the previous reply had a quote found in the parsed Step content. Return a new Diagnosis with valid quotes."
     : "";
   const checkText = checkOutput === undefined ? "" : `\n\nCheck output:\n${checkOutput}`;
+  const errorText = stuckError === undefined ? "" : `\n\nStuck Conversation error:\n${stuckError}`;
   try {
     const response = await ctx.modelRegistry.complete(
       model,
@@ -116,7 +121,7 @@ async function requestDiagnosis(
         systemPrompt: SYSTEM_PROMPT,
         messages: [{
           role: "user",
-          content: `Stuck Conversation: ${stuck ? "yes" : "no"}${retryNote}\n\n${transcript}${checkText}`,
+          content: `Stuck Conversation: ${stuck ? "yes" : "no"}${retryNote}${errorText}\n\n${transcript}${checkText}`,
           timestamp: Date.now(),
         } satisfies UserMessage],
       },
@@ -150,14 +155,15 @@ export async function diagnose(
   const assistants = branch
     .filter((entry) => entry.type === "message" && entry.message?.role === "assistant")
     .map((entry) => entry.message as AssistantMessage);
-  const stuck = isStuckConversation(assistants);
+  const stuckError = stuckConversationError(assistants);
+  const stuck = stuckError !== undefined;
   const transcript = conversationText(branch, steps);
 
   try {
-    let raw = await requestDiagnosis(ctx, transcript, stuck, false, checkOutput);
+    let raw = await requestDiagnosis(ctx, transcript, stuck, stuckError, false, checkOutput);
     let candidates = validCandidates(raw, steps);
     if (candidates.length === 0) {
-      raw = await requestDiagnosis(ctx, transcript, stuck, true, checkOutput);
+      raw = await requestDiagnosis(ctx, transcript, stuck, stuckError, true, checkOutput);
       candidates = validCandidates(raw, steps);
       if (candidates.length === 0) {
         return {
