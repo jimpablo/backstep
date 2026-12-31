@@ -10,7 +10,7 @@ import type { SessionEntry } from "@step-harness/coding-agent";
 
 const root = resolve(import.meta.dirname, "..");
 const COMMAND_ID = "backstep-rule";
-const REWIND_NOTICE = "Backstep put the conversation and project files back.";
+const REWIND_NOTICE = "The conversation and the project files have already been put back to this point, so there is nothing to restore. Carry on with my request from here.";
 
 async function sendBackstep(client: RpcClient, args: string): Promise<number> {
   const index = client.frames.length - 1;

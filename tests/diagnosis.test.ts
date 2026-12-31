@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { confirmSelection, startBackstep } from "./backstep-harness.js";
@@ -36,6 +36,54 @@ const candidate = (step: number, quote: string, hint = `Hint for Step ${step}`):
   quote,
   reason: `Step ${step} caused the problem.`,
   hint,
+});
+
+test("the current Check has a distinct prompt heading", async (t) => {
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf first" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([candidate(1, "printf first")]),
+  ]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = client.frames.length - 1;
+  client.send("prompt", { message: "/backstep false" });
+  const selection = await client.nextUi("select", beforeCommand);
+  const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
+  const request = messages.find((message) => message.role === "user")!.content;
+  assert.match(request, /The Check that must pass, and its output now:\nfalse/);
+  assert.doesNotMatch(request, /(?:^|\n)Check output:\nfalse/);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
+});
+
+test("the Diagnosis prompt explains earlier file changes and Stuck Conversations", async (t) => {
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf first" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([candidate(1, "printf first")]),
+  ]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await command(client);
+  const selection = await client.nextUi("select", beforeCommand);
+  const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
+  const systemPrompt = messages.find((message) => message.role === "system")!.content;
+  for (const line of [
+    "The mistake is often earlier than the Step that shows the error. Look at which Steps deleted or changed project files.",
+    "If a Step deleted or overwrote files that are needed and cannot be made again, the Faulty Step is that Step, even if it seemed to work. Its Hint must say which files to leave alone.",
+    "When there is a Check, the user wants that Check to pass. Stopping, waiting or asking the user does not make it pass.",
+    'Use "continue" only for a small mistake that can be fixed by more chatting, and never when needed files were lost.',
+    "Stuck means that the model API rejects every new request because of something already in the Conversation, such as an image it cannot decode. The bug in the user's task is not the cause.",
+    "In a stuck Conversation, the Faulty Step is the one that brought that content in. The Hint must first tell the agent not to bring it in again, naming the file or command, and to get what it needs in another way. Only then may it mention the task.",
+  ]) {
+    assert.ok(systemPrompt.includes(line), line);
+  }
+  assert.equal(systemPrompt.includes('Use "continue" only for a small mistake that can be fixed by more chatting.'), false);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
 });
 
 test("Diagnosis notifies the user before asking Step 5", async (t) => {
@@ -97,7 +145,7 @@ test("Diagnosis preselects the first Candidate and offers two alternatives and c
   assert.equal(model.requests.length, 6);
   assert.equal(model.requests[5].model, "scripted");
   assert.match(JSON.stringify(model.requests[5].messages), /Do not repeat the first command/);
-  assert.doesNotMatch(JSON.stringify(model.requests[5].messages), /Backstep rewound the conversation and project files to just before the Step you chose/);
+  assert.doesNotMatch(JSON.stringify(model.requests[5].messages), /Backstep put the conversation and project files back\./);
 });
 
 test("the selection title shortens long Quotes and keeps options on one line", async (t) => {
@@ -143,7 +191,8 @@ test("the chosen Candidate's Hint is sent after the Rewind", async (t) => {
   const rewoundRequest = JSON.stringify(model.requests.at(-1)!.messages);
   assert.match(rewoundRequest, /Do not repeat the second command/);
   assert.doesNotMatch(rewoundRequest, /Do not repeat the first command/);
-  assert.match(rewoundRequest, /conversation and project files.*back/i);
+  assert.match(rewoundRequest, /conversation and the project files have already been put back to this point/i);
+  assert.match(rewoundRequest, /nothing to restore/i);
 });
 
 test("continue advice sends the Hint and leaves the current work in place", async (t) => {
@@ -279,6 +328,120 @@ test("Diagnosis keeps messages and Steps in chronological order", async (t) => {
   assert.ok(firstStep > 0 && firstStep < afterFirst);
   assert.ok(afterFirst < secondUser && secondUser < secondStep);
   assert.ok(secondStep < afterSecond);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
+});
+
+test("parallel Steps are introduced as one group before they are listed", async (t) => {
+  const { client, model } = await startBackstep(t, [
+    { type: "tools", calls: [
+      { name: "bash", arguments: { command: "printf first" } },
+      { name: "bash", arguments: { command: "printf second" } },
+    ] },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([candidate(1, "printf first")]),
+  ]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await command(client);
+  const selection = await client.nextUi("select", beforeCommand);
+  const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
+  const request = messages.find((message) => message.role === "user")!.content;
+  const groupNotice = "Steps 1-2 ran together. Going back to any of them undoes all of them.";
+  assert.ok(request.includes(`${groupNotice}\n\nStep 1:`));
+  assert.ok(request.indexOf(groupNotice) < request.indexOf("Step 1:"));
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
+});
+
+test("Diagnosis reports file changes from adjacent snapshots and one current scan", async (t) => {
+  const { client, model, home } = await startBackstep(t, [
+    { type: "tools", calls: [
+      { name: "bash", arguments: { command: "rm deleted.txt; printf after > changed.txt; printf new > added.txt" } },
+      { name: "bash", arguments: { command: "printf parallel > parallel.txt" } },
+    ] },
+    { type: "tool", name: "bash", arguments: { command: "printf final > later.txt" } },
+    { type: "tool", name: "bash", arguments: { command: "printf nothing" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([candidate(3, "printf final > later.txt")]),
+  ], [], async (project) => {
+    await writeFile(join(project, "deleted.txt"), "delete me\n");
+    await writeFile(join(project, "changed.txt"), "before\n");
+    await writeFile(join(project, "later.txt"), "before\n");
+  });
+  await client.command("prompt", { message: "Change the files." });
+  await client.settledAfter(-1);
+
+  const snapshotCount = async (): Promise<number> => {
+    const projects = join(home, ".local", "share", "backstep", "snapshots");
+    const [project] = await readdir(projects);
+    const [session] = await readdir(join(projects, project));
+    return (await readdir(join(projects, project, session))).filter((name) => name.startsWith("step-")).length;
+  };
+  const snapshotsBefore = await snapshotCount();
+
+  const beforeCommand = await command(client);
+  const selection = await client.nextUi("select", beforeCommand);
+  const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
+  const request = messages.find((message) => message.role === "user")!.content;
+  const first = request.indexOf("Step 1:");
+  const second = request.indexOf("Step 2:");
+  const third = request.indexOf("Step 3:");
+  const fourth = request.indexOf("Step 4:");
+  const finished = request.indexOf("Assistant: Original branch finished");
+  assert.doesNotMatch(request.slice(first, second), /Project files after this Step:/);
+  assert.match(request.slice(second, third), /Project files after this Step: deleted deleted\.txt; changed changed\.txt; added added\.txt, parallel\.txt/);
+  assert.match(request.slice(third, fourth), /Project files after this Step: changed later\.txt/);
+  assert.doesNotMatch(request.slice(fourth, finished), /Project files after this Step:/);
+  assert.equal(await snapshotCount(), snapshotsBefore);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
+});
+
+test("Diagnosis caps each project-file change list at ten paths", async (t) => {
+  const shellCommand = Array.from({ length: 12 }, (_, index) => {
+    const suffix = String(index).padStart(2, "0");
+    return `rm deleted-${suffix}.txt; printf after > changed-${suffix}.txt; printf new > added-${suffix}.txt`;
+  }).join("; ");
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: shellCommand } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([candidate(1, "rm deleted-00.txt")]),
+  ], [], async (project) => {
+    for (let index = 0; index < 12; index++) {
+      const suffix = String(index).padStart(2, "0");
+      await writeFile(join(project, `deleted-${suffix}.txt`), "delete me\n");
+      await writeFile(join(project, `changed-${suffix}.txt`), "before\n");
+    }
+  });
+  await client.command("prompt", { message: "Change the files." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await command(client);
+  const selection = await client.nextUi("select", beforeCommand);
+  const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
+  const request = messages.find((message) => message.role === "user")!.content;
+  assert.match(request, /Project files after this Step: deleted deleted-00\.txt, deleted-01\.txt, deleted-02\.txt, deleted-03\.txt, deleted-04\.txt, deleted-05\.txt, deleted-06\.txt, deleted-07\.txt, deleted-08\.txt, deleted-09\.txt, and 2 more; changed changed-00\.txt, changed-01\.txt, changed-02\.txt, changed-03\.txt, changed-04\.txt, changed-05\.txt, changed-06\.txt, changed-07\.txt, changed-08\.txt, changed-09\.txt, and 2 more; added added-00\.txt, added-01\.txt, added-02\.txt, added-03\.txt, added-04\.txt, added-05\.txt, added-06\.txt, added-07\.txt, added-08\.txt, added-09\.txt, and 2 more/);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
+});
+
+test("Diagnosis omits file changes when a scan cannot read a changed file", async (t) => {
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "chmod 000 secret.txt" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([candidate(1, "chmod 000 secret.txt")]),
+  ], [], async (project) => {
+    await writeFile(join(project, "secret.txt"), "secret\n");
+  });
+  await client.command("prompt", { message: "Change the file permissions." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await command(client);
+  const selection = await client.nextUi("select", beforeCommand);
+  const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
+  assert.doesNotMatch(messages.find((message) => message.role === "user")!.content, /Project files after this Step:/);
   client.respondUi(selection, { cancelled: true });
   await commandDone(client, beforeCommand);
 });
@@ -464,6 +627,32 @@ test("Candidate quotes ignore whitespace and newline differences", async (t) => 
   assert.equal(selection.options!.length, 2);
   assert.equal(selection.options![0], "Step 1");
   assert.match(selection.title!, /Quote: printf first/);
+  assert.equal(model.requests.length, 3);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
+});
+
+test("Candidate quotes can include rendered Step labels and omitted images", async (t) => {
+  const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nKsAAAAASUVORK5CYII=", "base64");
+  const renderedQuote = "Arguments: image.png\nResult: Read image file [image/png]\n[Current model does not support images. The image will be omitted from this request.]\n[image omitted]";
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "read", arguments: { path: "image.png" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([candidate(1, renderedQuote)]),
+    diagnosis([candidate(1, "image.png")]),
+    { type: "text", text: "Rewound branch continued" },
+  ], [], async (project) => {
+    await writeFile(join(project, "image.png"), image);
+  });
+  await client.command("prompt", { message: "Please inspect the image." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await command(client);
+  const selection = await client.nextUi("select", beforeCommand);
+  const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
+  assert.ok(messages.find((message) => message.role === "user")!.content.includes(renderedQuote));
+  assert.deepEqual(selection.options, ["Step 1", "Cancel"]);
+  assert.match(selection.title!, /Quote: Arguments: image\.png Result: Read image file \[image\/png\]/);
   assert.equal(model.requests.length, 3);
   client.respondUi(selection, { cancelled: true });
   await commandDone(client, beforeCommand);

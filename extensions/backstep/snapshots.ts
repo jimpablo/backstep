@@ -321,6 +321,50 @@ function sameFile(left: FileRecord | undefined, right: FileRecord | undefined): 
     && left.hash === right.hash && left.mode === right.mode;
 }
 
+export interface ProjectFileChanges {
+  deleted: string[];
+  changed: string[];
+  added: string[];
+}
+
+export interface ProjectFileScan {
+  files: FileSnapshot["files"];
+  skipped: FileSnapshot["skipped"];
+}
+
+function sameSkipped(
+  left: FileSnapshot["skipped"][string] | undefined,
+  right: FileSnapshot["skipped"][string] | undefined,
+): boolean {
+  return left?.reason === right?.reason && left?.size === right?.size && left?.mtimeMs === right?.mtimeMs;
+}
+
+export function projectFileChanges(
+  before: FileSnapshot,
+  after: ProjectFileScan,
+): ProjectFileChanges | undefined {
+  for (const [name, skipped] of Object.entries(after.skipped)) {
+    if (skipped.reason !== "large" && skipped.reason !== "unreadable") continue;
+    if (!sameSkipped(before.skipped[name], skipped)) return undefined;
+  }
+  for (const name of Object.keys(before.skipped)) {
+    const skipped = before.skipped[name];
+    if (skipped.reason !== "large" && skipped.reason !== "unreadable") continue;
+    if (Object.keys(after.files).some((file) => isCoveredBySkippedPath({ [name]: skipped }, file))) return undefined;
+  }
+  const deleted = Object.keys(before.files).filter((name) => !after.files[name]).sort((a, b) => a.localeCompare(b));
+  const added = Object.keys(after.files).filter((name) => !before.files[name]).sort((a, b) => a.localeCompare(b));
+  const changed = Object.keys(before.files)
+    .filter((name) => after.files[name] && !sameFile(before.files[name], after.files[name]))
+    .sort((a, b) => a.localeCompare(b));
+  return { deleted, changed, added };
+}
+
+export async function scanProjectFiles(projectRoot: string): Promise<ProjectFileScan> {
+  const scan = await scanProject(resolve(projectRoot));
+  return { files: scan.files, skipped: scan.skipped };
+}
+
 function isCoveredBySkippedPath(skipped: Record<string, SkippedPath>, name: string): boolean {
   let current = name;
   while (true) {

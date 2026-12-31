@@ -1,5 +1,5 @@
 import type { SessionEntry, ToolCall, ToolResultMessage } from "@step-harness/coding-agent";
-import type { FileSnapshot } from "./snapshots.js";
+import type { FileSnapshot, ProjectFileChanges } from "./snapshots.js";
 
 export interface Step {
   number: number;
@@ -97,6 +97,11 @@ export function collectSteps(entries: SessionEntry[]): Step[] {
       const resultStatus = result?.isError
         ? " (error)"
         : typeof exitCode === "number" && exitCode !== 0 ? ` (exit ${exitCode})` : "";
+      const requestText = [
+        `Step ${number}: ${toolCall.name}`,
+        `Arguments: ${shorten(argumentsText) || "(none)"}`,
+        `Result${resultStatus}: ${shorten(resultText) || "(none)"}`,
+      ].join("\n");
       steps.push({
         number,
         entryId: entry.id,
@@ -104,12 +109,8 @@ export function collectSteps(entries: SessionEntry[]): Step[] {
         label: `Step ${number}: ${toolCall.name} — ${toolSummary(toolCall)}`,
         command: isCommandTool(toolCall.name),
         error,
-        quoteTexts: [toolCall.name, ...argumentsList, ...resultParts].filter(Boolean),
-        requestText: [
-          `Step ${number}: ${toolCall.name}`,
-          `Arguments: ${shorten(argumentsText) || "(none)"}`,
-          `Result${resultStatus}: ${shorten(resultText) || "(none)"}`,
-        ].join("\n"),
+        quoteTexts: [toolCall.name, ...argumentsList, ...resultParts, requestText].filter(Boolean),
+        requestText,
       });
     }
   }
@@ -121,6 +122,7 @@ export function conversationText(
   steps: Step[],
   annotateMissingSnapshots = true,
   stepLabel = "Step",
+  projectChanges?: ReadonlyMap<string, string>,
 ): string {
   const messages: string[] = [];
   const stepsByEntry = new Map<string, Step[]>();
@@ -138,13 +140,32 @@ export function conversationText(
       const text = contentText(message.content);
       if (text) messages.push(`Assistant: ${shorten(text)}`);
       const entrySteps = stepsByEntry.get(entry.id) ?? [];
-      messages.push(...entrySteps.map((step) => {
+      if (entrySteps.length > 1) {
+        messages.push(`Steps ${entrySteps[0].number}-${entrySteps.at(-1)!.number} ran together. Going back to any of them undoes all of them.`);
+      }
+      const renderedSteps = entrySteps.map((step) => {
         const requestText = step.requestText.replace(/^Step \d+:/, `${stepLabel} ${step.number}:`);
         return step.snapshot || !annotateMissingSnapshots
           ? requestText
           : `${requestText}\nCannot be selected: no file snapshot.`;
-      }));
+      });
+      const changes = projectChanges?.get(entry.id);
+      if (changes && renderedSteps.length > 0) renderedSteps[renderedSteps.length - 1] += `\n${changes}`;
+      messages.push(...renderedSteps);
     }
   }
   return messages.join("\n\n");
+}
+
+function formatPaths(paths: string[]): string {
+  const shown = paths.slice(0, 10).join(", ");
+  return paths.length > 10 ? `${shown}, and ${paths.length - 10} more` : shown;
+}
+
+export function formatProjectFileChanges(changes: ProjectFileChanges): string | undefined {
+  const parts: string[] = [];
+  if (changes.deleted.length > 0) parts.push(`deleted ${formatPaths(changes.deleted)}`);
+  if (changes.changed.length > 0) parts.push(`changed ${formatPaths(changes.changed)}`);
+  if (changes.added.length > 0) parts.push(`added ${formatPaths(changes.added)}`);
+  return parts.length === 0 ? undefined : `Project files after this Step: ${parts.join("; ")}`;
 }

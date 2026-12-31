@@ -1,11 +1,9 @@
 import type { ExtensionCommandContext } from "@step-harness/coding-agent";
 import { restoreState, type AttemptResult } from "./attempts.js";
 import { classifyAgentFailure, type AttemptFeedback, type Candidate } from "./diagnosis.js";
-import { skippedNotice } from "./notices.js";
+import { REWIND_NOTICE, skippedNotice } from "./notices.js";
 import { rewindSnapshot, type FileChange, type FileSnapshot } from "./snapshots.js";
 import type { Step } from "./steps.js";
-
-export const REWIND_NOTICE = "Backstep put the conversation and project files back.";
 
 type RunAttempt = (
   ctx: ExtensionCommandContext,

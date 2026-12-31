@@ -4,7 +4,7 @@ import { createAttemptRunner, restoreState } from "./attempts.js";
 import { runAttemptLoop, type NextCandidate } from "./attempt-loop.js";
 import { runCheck } from "./checks.js";
 import { diagnose, stuckConversationError, type Candidate } from "./diagnosis.js";
-import { skippedNotice } from "./notices.js";
+import { REWIND_NOTICE, skippedNotice } from "./notices.js";
 import {
   captureSnapshot,
   InvalidSnapshotError,
@@ -20,8 +20,6 @@ import {
   type FileSnapshot,
 } from "./snapshots.js";
 import { collectSteps, type Step } from "./steps.js";
-
-const REWIND_NOTICE = "Backstep put the conversation and project files back.";
 
 interface SelectableStep extends Step {
   snapshot: FileSnapshot;

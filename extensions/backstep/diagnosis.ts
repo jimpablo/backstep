@@ -4,7 +4,8 @@ import type {
   TextContent,
   UserMessage,
 } from "@step-harness/coding-agent";
-import { conversationText, type Step } from "./steps.js";
+import { projectFileChanges, scanProjectFiles, type ProjectFileScan } from "./snapshots.js";
+import { conversationText, formatProjectFileChanges, type Step } from "./steps.js";
 
 const SYSTEM_PROMPT = `You diagnose a failed coding-agent run.
 Return only JSON in this shape:
@@ -13,10 +14,15 @@ Give one first choice and at most two alternatives, best first.
 Every quote must be copied exactly from the parsed content of that Step, not from escaped JSON.
 A Candidate's step and quote must come only from a Step in the original conversation, never from Previous Attempts.
 The Hint must say what went wrong and what to avoid, without giving the answer.
-Use "continue" only for a small mistake that can be fixed by more chatting.
+The mistake is often earlier than the Step that shows the error. Look at which Steps deleted or changed project files.
+If a Step deleted or overwrote files that are needed and cannot be made again, the Faulty Step is that Step, even if it seemed to work. Its Hint must say which files to leave alone.
+When there is a Check, the user wants that Check to pass. Stopping, waiting or asking the user does not make it pass.
+Use "continue" only for a small mistake that can be fixed by more chatting, and never when needed files were lost.
 When Previous Attempts and Unused Candidates are present, prefer an unused Candidate.
 You may propose a new Step or a new Hint, but never repeat the same Step with the same Hint.
-If the Conversation is stuck, you must use "rewind".`;
+If the Conversation is stuck, you must use "rewind".
+Stuck means that the model API rejects every new request because of something already in the Conversation, such as an image it cannot decode. The bug in the user's task is not the cause.
+In a stuck Conversation, the Faulty Step is the one that brought that content in. The Hint must first tell the agent not to bring it in again, naming the file or command, and to get what it needs in another way. Only then may it mention the task.`;
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
@@ -146,7 +152,7 @@ async function requestDiagnosis(
   const retryNote = retry
     ? "\nNo Candidate in the previous reply had a quote found in the parsed Step content. Return a new Diagnosis with valid quotes."
     : "";
-  const checkText = checkOutput === undefined ? "" : `\n\nCheck output:\n${checkOutput}`;
+  const checkText = checkOutput === undefined ? "" : `\n\nThe Check that must pass, and its output now:\n${checkOutput}`;
   const errorText = stuckError === undefined ? "" : `\n\nStuck Conversation error:\n${stuckError}`;
   const attemptsText = options.attempts?.length
     ? `\n\nPrevious Attempts:\n${options.attempts.map((attempt) => [
@@ -156,6 +162,9 @@ async function requestDiagnosis(
         `Agent actions:\n${attempt.actions || "(none)"}`,
         attempt.checkOutput === undefined ? "" : `Check output:\n${attempt.checkOutput}`,
         `Detail: ${attempt.detail}`,
+        attempt.result === "failed" && classifyAgentFailure(attempt.detail) === "conversation"
+          ? "This Attempt got the Conversation stuck again. Its Hint did not prevent it."
+          : "",
       ].filter(Boolean).join("\n")).join("\n\n")}`
     : "";
   const unusedText = options.unusedCandidates?.length
@@ -212,7 +221,36 @@ export async function diagnose(
     .map((entry) => entry.message as AssistantMessage);
   const stuckError = stuckConversationError(assistants);
   const stuck = stuckError !== undefined;
-  const transcript = conversationText(branch, steps);
+  const groups = new Map<string, Step[]>();
+  for (const step of steps) {
+    const group = groups.get(step.entryId) ?? [];
+    group.push(step);
+    groups.set(step.entryId, group);
+  }
+  const orderedGroups = [...groups.values()];
+  const projectChanges = new Map<string, string>();
+  for (let index = 0; index < orderedGroups.length; index++) {
+    const group = orderedGroups[index];
+    const before = group[0].snapshot;
+    if (!before) continue;
+    let after: ProjectFileScan | undefined;
+    if (index + 1 < orderedGroups.length) {
+      const snapshot = orderedGroups[index + 1][0].snapshot;
+      after = snapshot ? { files: snapshot.files, skipped: snapshot.skipped } : undefined;
+    } else {
+      try {
+        after = await scanProjectFiles(ctx.cwd);
+      } catch {
+        continue;
+      }
+    }
+    if (!after) continue;
+    const changes = projectFileChanges(before, after);
+    if (!changes) continue;
+    const formatted = formatProjectFileChanges(changes);
+    if (formatted) projectChanges.set(group[0].entryId, formatted);
+  }
+  const transcript = conversationText(branch, steps, true, "Step", projectChanges);
 
   try {
     let raw = await requestDiagnosis(ctx, transcript, stuck, stuckError, false, checkOutput, options);

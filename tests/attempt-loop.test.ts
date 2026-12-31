@@ -376,6 +376,11 @@ test("a conversation-damage Agent failure counts as failed and retries", async (
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "fixed");
   assert.equal(model.requests.length, 8);
+  const secondDiagnosis = [...model.requests].reverse().find((request) =>
+    request.model === "step-5" && JSON.stringify(request.messages).includes("Previous Attempts"));
+  assert.ok(secondDiagnosis);
+  const messages = secondDiagnosis.messages as Array<{ role: string; content: string }>;
+  assert.match(messages.find((message) => message.role === "user")!.content, /This Attempt got the Conversation stuck again\. Its Hint did not prevent it\./);
   const notices = noticesAfter(client, client.frames.indexOf(confirmation));
   assert.ok(notices.some((frame) => /Attempt 1 of 3 failed.*Bad request/i.test(frame.message ?? "")));
   assert.ok(notices.some((frame) => /Attempt 2 of 3: Step 2/i.test(frame.message ?? "")));

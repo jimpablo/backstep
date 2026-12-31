@@ -62,7 +62,7 @@ test("choosing the first Step keeps the user's original request", async (t) => {
   assert.equal(model.requests.length, 4);
   const rewoundRequest = JSON.stringify(model.requests[3].messages);
   assert.match(rewoundRequest, /Please inspect the project\./);
-  assert.match(rewoundRequest, /Backstep rewound/);
+  assert.match(rewoundRequest, /already been put back to this point/i);
   assert.doesNotMatch(rewoundRequest, /printf first/);
   assert.doesNotMatch(rewoundRequest, /Original branch finished/);
 });
@@ -94,7 +94,7 @@ test("parallel tool calls from one message are rewound together", async (t) => {
   assert.equal(model.requests.length, 4);
   const rewoundRequest = JSON.stringify(model.requests[3].messages);
   assert.match(rewoundRequest, /Please inspect the project\./);
-  assert.match(rewoundRequest, /Backstep rewound/);
+  assert.match(rewoundRequest, /already been put back to this point/i);
   assert.doesNotMatch(rewoundRequest, /printf first/);
   assert.doesNotMatch(rewoundRequest, /printf second/);
   assert.doesNotMatch(rewoundRequest, /Original branch finished/);
@@ -126,7 +126,7 @@ test("Backstep recovers a Stuck Conversation", async (t) => {
   assert.equal(model.requests.length, 5);
   const recoveredRequest = JSON.stringify(model.requests[4].messages);
   assert.match(recoveredRequest, /Read the image\./);
-  assert.match(recoveredRequest, /Backstep rewound/);
+  assert.match(recoveredRequest, /already been put back to this point/i);
   assert.doesNotMatch(recoveredRequest, /I read the image/);
   assert.doesNotMatch(recoveredRequest, /Continue\./);
 });
@@ -410,7 +410,7 @@ test("a snapshot limit is reported once per session and creates no Step snapshot
 });
 
 test("a project that grows past the scan limit stops after selection instead of an extension error", async (t) => {
-  const { client, project } = await startBackstep(t, [
+  const { client, model, project } = await startBackstep(t, [
     { type: "tool", name: "run_command", arguments: { command: "printf first" } },
     { type: "text", text: "Original branch finished" },
     diagnosis([{ step: 1, quote: "printf first" }]),
@@ -428,6 +428,8 @@ test("a project that grows past the scan limit stops after selection instead of 
   const diagnosisNotice = await client.nextUi("notify", beforeCommand);
   assert.match(diagnosisNotice.message!, /asking Step 5/i);
   const selection = await client.nextUi("select", client.frames.indexOf(diagnosisNotice));
+  const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
+  assert.doesNotMatch(messages.find((message) => message.role === "user")!.content, /Project files after this Step:/);
   client.respondUi(selection, { value: selection.options![0] });
   const notice = await client.nextUi("notify", client.frames.indexOf(selection));
 
@@ -596,7 +598,7 @@ test("a chosen Step rewinds the next request and keeps the dropped work as a bra
   const rewoundRequest = JSON.stringify(model.requests[4].messages);
   assert.match(rewoundRequest, /Please inspect the project\./);
   assert.match(rewoundRequest, /printf first/);
-  assert.match(rewoundRequest, /Backstep rewound/);
+  assert.match(rewoundRequest, /already been put back to this point/i);
   assert.doesNotMatch(rewoundRequest, /printf second/);
   assert.doesNotMatch(rewoundRequest, /Original branch finished/);
 

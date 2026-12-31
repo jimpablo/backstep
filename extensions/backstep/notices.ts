@@ -1,5 +1,7 @@
 import type { FileChange, SkipReason } from "./snapshots.js";
 
+export const REWIND_NOTICE = "The conversation and the project files have already been put back to this point, so there is nothing to restore. Carry on with my request from here.";
+
 const SKIP_LABELS: Record<SkipReason, string> = {
   git: "Git's own data",
   dependency: "dependency folder",
