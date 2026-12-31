@@ -23,15 +23,17 @@ function diagnosis(quote: string): ScriptedReply {
   };
 }
 
+const COMMAND_ID = "backstep-attempts";
+
 async function sendBackstep(client: RpcClient, check: string): Promise<number> {
   const index = client.frames.length - 1;
-  client.send("prompt", { message: `/backstep ${check}` });
+  client.send("prompt", { id: COMMAND_ID, message: `/backstep ${check}` });
   return index;
 }
 
 async function commandDone(client: RpcClient, after: number): Promise<void> {
   await client.waitFor(
-    (frame) => frame.type === "response" && frame.command === "prompt"
+    (frame) => frame.type === "response" && frame.id === COMMAND_ID
       && client.frames.indexOf(frame) > after,
     "backstep command response",
   );

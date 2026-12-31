@@ -11,6 +11,7 @@ Return only JSON in this shape:
 {"verdict":"rewind"|"continue","candidates":[{"step":1,"quote":"exact parsed content","reason":"one sentence","hint":"short guidance without the answer"}]}
 Give one first choice and at most two alternatives, best first.
 Every quote must be copied exactly from the parsed content of that Step, not from escaped JSON.
+A Candidate's step and quote must come only from a Step in the original conversation, never from Previous Attempts.
 The Hint must say what went wrong and what to avoid, without giving the answer.
 Use "continue" only for a small mistake that can be fixed by more chatting.
 When Previous Attempts and Unused Candidates are present, prefer an unused Candidate.

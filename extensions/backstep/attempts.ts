@@ -93,7 +93,7 @@ export function createAttemptRunner(pi: ExtensionAPI) {
     const actions = (): string => {
       const entries = ctx.sessionManager.getBranch()
         .filter((entry) => !baseline.has(entry.id) && entry.message?.role !== "user");
-      return conversationText(entries, collectSteps(entries), false);
+      return conversationText(entries, collectSteps(entries), false, "Action");
     };
     const fail = (reason: "check" | "stopped" | "crash", detail: string, checkOutput?: string): AttemptResult => ({
       kind: "failed",

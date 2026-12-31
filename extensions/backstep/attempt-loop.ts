@@ -40,7 +40,7 @@ function candidateKey(candidate: Candidate): string {
 function summaryMessage(entries: SummaryEntry[]): string {
   const details = entries.map((entry) =>
     `Attempt ${entry.number}: Step ${entry.step} — ${entry.result} (${entry.detail})`);
-  return `Attempts: ${details.join("; ")}.`;
+  return ["Attempts:", ...details].join("\n");
 }
 
 export async function runAttemptLoop(options: AttemptLoopOptions): Promise<void> {
@@ -61,6 +61,7 @@ export async function runAttemptLoop(options: AttemptLoopOptions): Promise<void>
   const attempts: AttemptFeedback[] = [];
   const summary: SummaryEntry[] = [];
   let candidate = selectedCandidate;
+  let skippedNoticeShown = false;
 
   const notifySummary = (): void => {
     if (summary.length > 0) ctx.ui.notify(summaryMessage(summary), "info");
@@ -105,13 +106,15 @@ export async function runAttemptLoop(options: AttemptLoopOptions): Promise<void>
       stopWithSummary(`Attempt ${number} of 3 could not run because Step ${step.number} has no file snapshot. Everything is unchanged.`);
       return;
     }
-    ctx.ui.notify(`Attempt ${number} of 3: ${step.label}`, "info");
     const navigation = await ctx.navigateTree(step.parentId);
     if (navigation.cancelled) {
       summary.push({ number, step: step.number, result: "failed", detail: "tree navigation was cancelled" });
       stopWithSummary(`Attempt ${number} of 3 failed: Backstep could not change branches. Everything is unchanged.`);
       return;
     }
+    const previous = attempts.at(-1);
+    const previousResult = previous ? `\nAttempt ${previous.number} ${previous.result}: ${previous.detail}` : "";
+    ctx.ui.notify(`Attempt ${number} of 3: ${step.label}${previousResult}`, "info");
     ctx.ui.setEditorText("");
 
     let changes: FileChange[];
@@ -127,7 +130,10 @@ export async function runAttemptLoop(options: AttemptLoopOptions): Promise<void>
       return;
     }
     const skipped = skippedNotice(changes);
-    if (skipped) ctx.ui.notify(skipped, "warning");
+    if (skipped && !skippedNoticeShown) {
+      skippedNoticeShown = true;
+      ctx.ui.notify(skipped, "warning");
+    }
     if (number === 1 && unavailable > 0) {
       ctx.ui.notify(`${unavailable} Step${unavailable === 1 ? "" : "s"} without a file snapshot could not be chosen.`, "warning");
     }

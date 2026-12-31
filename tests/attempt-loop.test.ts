@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { startBackstep } from "./backstep-harness.js";
@@ -65,6 +65,24 @@ function noticesAfter(client: RpcClient, index: number) {
     && client.frames.indexOf(frame) > index);
 }
 
+test("a cancelled Rewind does not announce an Attempt start", async (t) => {
+  const { client } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf first" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([{ step: 1, quote: "printf first", hint: "Avoid it." }]),
+  ], [join(root, "tests/fixtures/cancel-navigation.ts")]);
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await sendBackstep(client, "false");
+  const { confirmation } = await chooseAndConfirm(client, beforeCommand);
+  await commandDone(client, beforeCommand);
+
+  const notices = noticesAfter(client, client.frames.indexOf(confirmation));
+  assert.equal(notices.some((frame) => /^Attempt 1 of 3:/.test(frame.message ?? "")), false);
+  assert.ok(notices.some((frame) => /could not change branches/i.test(frame.message ?? "")));
+});
+
 test("the second Attempt learns from the first and can pass", async (t) => {
   const check = 'if [ "$(cat state.txt)" = fixed ]; then exit 0; fi; echo "check saw $(cat state.txt)"; exit 1';
   const { client, model, project } = await startBackstep(t, [
@@ -106,12 +124,20 @@ test("the second Attempt learns from the first and can pass", async (t) => {
   assert.match(request, /check saw attempt-one/);
   assert.match(request, /Step 2/);
   assert.match(request, /Avoid the second command/);
+  assert.match(request, /Agent actions:\nAction 1: bash/);
+  assert.doesNotMatch(request, /Agent actions:\nStep 1:/);
+  const systemPrompt = secondDiagnosis.find((message) => message.role === "system")!.content;
+  assert.ok(systemPrompt.includes(
+    "A Candidate's step and quote must come only from a Step in the original conversation, never from Previous Attempts.",
+  ));
 
   const notices = client.frames.filter((frame) =>
     frame.type === "extension_ui_request" && frame.method === "notify"
     && client.frames.indexOf(frame) > client.frames.indexOf(confirmation));
   assert.ok(notices.some((frame) => /Attempt 1 of 3.*Step 1/i.test(frame.message ?? "")));
-  assert.ok(notices.some((frame) => /Attempt 2 of 3.*Step 2/i.test(frame.message ?? "")));
+  const secondStart = notices.find((frame) => /^Attempt 2 of 3:/.test(frame.message ?? ""));
+  assert.match(secondStart!.message!, /Step 2/);
+  assert.match(secondStart!.message!, /Attempt 1 failed: Check failed with exit code 1\./);
   assert.ok(notices.some((frame) => /Attempt 1.*Step 1.*failed/i.test(frame.message ?? "")));
   assert.ok(notices.some((frame) => /Attempt 2.*Step 2.*passed/i.test(frame.message ?? "")));
   assert.equal(client.frames.filter((frame) => frame.type === "extension_ui_request" && frame.method === "select").length, 1);
@@ -141,6 +167,8 @@ test("three failed Attempts restore the confirmed conversation and files", async
     { type: "text", text: "Attempt 3 finished" },
   ], [], async (directory) => {
     await writeFile(join(directory, "state.txt"), "before\n");
+    await mkdir(join(directory, "node_modules"));
+    await writeFile(join(directory, "node_modules", "keep.txt"), "dependency\n");
   });
   await client.command("prompt", { message: "Change the file." });
   await client.settledAfter(-1);
@@ -163,9 +191,13 @@ test("three failed Attempts restore the confirmed conversation and files", async
   }
   const summaries = notices.filter((frame) => /^Attempts:/.test(frame.message ?? ""));
   assert.equal(summaries.length, 1);
-  assert.match(summaries[0].message!, /Attempt 1: Step 1 — failed/);
-  assert.match(summaries[0].message!, /Attempt 2: Step 2 — failed/);
-  assert.match(summaries[0].message!, /Attempt 3: Step 3 — failed/);
+  assert.equal(notices.filter((frame) => /^Skipped paths were not restored:/.test(frame.message ?? "")).length, 1);
+  assert.deepEqual(summaries[0].message!.split("\n"), [
+    "Attempts:",
+    "Attempt 1: Step 1 — failed (Check failed with exit code 1.)",
+    "Attempt 2: Step 2 — failed (Check failed with exit code 1.)",
+    "Attempt 3: Step 3 — failed (Check failed with exit code 1.)",
+  ]);
   assert.equal(client.frames.filter((frame) => frame.type === "extension_ui_request" && frame.method === "select").length, 1);
   assert.equal(client.frames.filter((frame) => frame.type === "extension_ui_request" && frame.method === "confirm").length, 1);
 });

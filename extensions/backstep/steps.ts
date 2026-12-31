@@ -110,7 +110,12 @@ export function collectSteps(entries: SessionEntry[]): Step[] {
   return steps;
 }
 
-export function conversationText(entries: SessionEntry[], steps: Step[], annotateMissingSnapshots = true): string {
+export function conversationText(
+  entries: SessionEntry[],
+  steps: Step[],
+  annotateMissingSnapshots = true,
+  stepLabel = "Step",
+): string {
   const messages: string[] = [];
   const stepsByEntry = new Map<string, Step[]>();
   for (const step of steps) {
@@ -126,9 +131,13 @@ export function conversationText(entries: SessionEntry[], steps: Step[], annotat
     } else if (message?.role === "assistant") {
       const text = contentText(message.content);
       if (text) messages.push(`Assistant: ${shorten(text)}`);
-      messages.push(...(stepsByEntry.get(entry.id) ?? []).map((step) => step.snapshot || !annotateMissingSnapshots
-        ? step.requestText
-        : `${step.requestText}\nCannot be selected: no file snapshot.`));
+      const entrySteps = stepsByEntry.get(entry.id) ?? [];
+      messages.push(...entrySteps.map((step) => {
+        const requestText = step.requestText.replace(/^Step \d+:/, `${stepLabel} ${step.number}:`);
+        return step.snapshot || !annotateMissingSnapshots
+          ? requestText
+          : `${requestText}\nCannot be selected: no file snapshot.`;
+      }));
     }
   }
   return messages.join("\n\n");
