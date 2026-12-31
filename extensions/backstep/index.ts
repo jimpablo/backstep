@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import type { AssistantMessage, ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionEntry } from "@step-harness/coding-agent";
-import { createAttemptRunner, restoreFiles, restoreState } from "./attempts.js";
+import { createAttemptRunner, restoreState } from "./attempts.js";
 import { runAttemptLoop, type NextCandidate } from "./attempt-loop.js";
 import { runCheck } from "./checks.js";
 import { diagnose, stuckConversationError, type Candidate } from "./diagnosis.js";
@@ -52,7 +52,7 @@ function describeChange(change: FileChange): string {
   return `${change.kind === "delete" ? "Delete" : "Rewind"}: ${change.path}`;
 }
 
-function previewMessage(changes: FileChange[], commandsDropped: boolean, check?: string): string {
+function previewMessage(changes: FileChange[], commandsDropped: boolean, check?: string, rule = false): string {
   const fileChanges = changes.filter((change) => change.kind !== "skipped");
   const skipped = changes.filter((change) => change.kind === "skipped");
   const lines = fileChanges.slice(0, 20).map(describeChange);
@@ -79,7 +79,7 @@ function previewMessage(changes: FileChange[], commandsDropped: boolean, check?:
       "",
       `Check: ${check}`,
       "Backstep may run up to 3 Attempts.",
-      "Later Attempts may rewind to a different Step.",
+      rule ? "Every Attempt goes back to the same Step." : "Later Attempts may rewind to a different Step.",
       "Do not change project files while Backstep is running.",
       "Stop with Ctrl+Q or /backstep stop.",
     );
@@ -246,39 +246,8 @@ export default function backstep(pi: ExtensionAPI): void {
 
       let checkOutput: string | undefined;
       if (check) {
-        let checkSnapshot: FileSnapshot;
-        try {
-          checkSnapshot = await captureSnapshot(ctx.cwd, join(root, "check"));
-        } catch (error) {
-          if (error instanceof SnapshotLimitError) {
-            notifySnapshotLimit(ctx, error);
-            return;
-          }
-          ctx.ui.notify(`Backstep could not snapshot the project before the Check: ${String(error)}`, "error");
-          return;
-        }
         ctx.ui.notify(`Running Check: ${check}`, "info");
         const result = await runCheck(check, ctx.cwd, controller.signal);
-        let afterCheck: FileSnapshot;
-        try {
-          afterCheck = await captureSnapshot(ctx.cwd, join(root, "check-after"), undefined, {
-            enforceLimits: false,
-            includeLarge: false,
-          });
-        } catch (error) {
-          ctx.ui.notify(`Backstep could not inspect project files after the Check: ${String(error)}`, "error");
-          return;
-        }
-        for (const [name, record] of Object.entries(afterCheck.skipped)) {
-          if (!checkSnapshot.files[name] && !checkSnapshot.skipped[name]) checkSnapshot.skipped[name] = record;
-        }
-        const restored = await restoreFiles(ctx, checkSnapshot);
-        if (restored.error) {
-          ctx.ui.notify(`Backstep could not restore project files after the Check: ${restored.error}`, "error");
-          return;
-        }
-        const skipped = skippedNotice(restored.changes);
-        if (skipped) ctx.ui.notify(skipped, "warning");
         if (result.aborted) {
           ctx.ui.notify("Backstep stopped. Nothing changed.", "info");
           return;
@@ -389,7 +358,7 @@ export default function backstep(pi: ExtensionAPI): void {
       const confirmed = await ctx.ui.confirm(
         "Rewind conversation and files?",
         rule
-          ? [`Selected by rule: ${step.label}`, "", previewMessage(changes, commandsDropped, check)].join("\n")
+          ? [`Selected by rule: ${step.label}`, "", previewMessage(changes, commandsDropped, check, true)].join("\n")
           : previewMessage(changes, commandsDropped, check),
         { signal: controller.signal },
       );

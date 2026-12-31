@@ -22,5 +22,6 @@ Asked three times about each of three known failures, Step 5 named an acceptable
 
 - Small mistakes are cheaper to fix by continuing, so a Diagnosis can say that no Rewind is needed.
 - When the conversation can no longer send requests, continuing is not offered.
+- Backstep does not change project files until the user confirms the Rewind, because a long initial Check cannot distinguish its own writes from the user's. Restore therefore returns files to the moment of confirmation.
 
 Issue #6 implements the first vertical slice: one checked Attempt, then Restore on failure. Issue #7 extends this to up to three Attempts; the three-Attempt policy remains the target.

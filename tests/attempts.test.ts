@@ -89,7 +89,7 @@ test("Check announces its command before running", async (t) => {
   await commandDone(client, beforeCommand);
 });
 
-test("initial Check file changes are restored before Diagnosis", async (t) => {
+test("cancelling after a failing initial Check keeps files changed during the Check", async (t) => {
   const { client, project } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt" } },
     { type: "text", text: "Original branch finished" },
@@ -99,16 +99,25 @@ test("initial Check file changes are restored before Diagnosis", async (t) => {
   });
   await client.command("prompt", { message: "Change the file." });
   await client.settledAfter(-1);
-  await writeFile(join(project, "state.txt"), "user edit\n");
 
-  const beforeCommand = await sendBackstep(client, "printf check > state.txt; exit 1");
+  const beforeCommand = await sendBackstep(
+    client,
+    "touch check-started; while [ ! -f check-finish ]; do sleep 0.01; done; exit 1",
+  );
+  await waitForFile(join(project, "check-started"));
+  await writeFile(join(project, "state.txt"), "user edit\n");
+  await writeFile(join(project, "new.txt"), "new file\n");
+  await writeFile(join(project, "check-finish"), "");
   const selection = await client.nextUi("select", beforeCommand);
-  assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
   client.respondUi(selection, { cancelled: true });
   await commandDone(client, beforeCommand);
+
+  assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
+  assert.equal(await readFile(join(project, "new.txt"), "utf8"), "new file\n");
+  await stat(join(project, "check-started"));
 });
 
-test("stopping the initial Check restores its file changes", async (t) => {
+test("a passing initial Check keeps files changed during the Check", async (t) => {
   const { client, project } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt" } },
     { type: "text", text: "Original branch finished" },
@@ -117,16 +126,44 @@ test("stopping the initial Check restores its file changes", async (t) => {
   });
   await client.command("prompt", { message: "Change the file." });
   await client.settledAfter(-1);
-  await writeFile(join(project, "state.txt"), "user edit\n");
 
-  const beforeCommand = await sendBackstep(client, "printf check > state.txt; touch check-started; sleep 5");
+  const beforeCommand = await sendBackstep(
+    client,
+    "touch check-started; while [ ! -f check-finish ]; do sleep 0.01; done; exit 0",
+  );
   await waitForFile(join(project, "check-started"));
+  await writeFile(join(project, "state.txt"), "user edit\n");
+  await writeFile(join(project, "new.txt"), "new file\n");
+  await writeFile(join(project, "check-finish"), "");
+  await noticeMatching(client, /Check passed/i, beforeCommand);
+  await commandDone(client, beforeCommand);
+
+  assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
+  assert.equal(await readFile(join(project, "new.txt"), "utf8"), "new file\n");
+  await stat(join(project, "check-started"));
+});
+
+test("stopping the initial Check keeps files changed during the Check", async (t) => {
+  const { client, project } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt" } },
+    { type: "text", text: "Original branch finished" },
+  ], [], async (directory) => {
+    await writeFile(join(directory, "state.txt"), "before\n");
+  });
+  await client.command("prompt", { message: "Change the file." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await sendBackstep(client, "touch check-started; sleep 5");
+  await waitForFile(join(project, "check-started"));
+  await writeFile(join(project, "state.txt"), "user edit\n");
+  await writeFile(join(project, "new.txt"), "new file\n");
   const stopped = await client.command("prompt", { message: "/backstep stop" });
   assert.equal(stopped.success, true);
   await commandDone(client, beforeCommand);
 
   assert.equal(await readFile(join(project, "state.txt"), "utf8"), "user edit\n");
-  await assert.rejects(stat(join(project, "check-started")), { code: "ENOENT" });
+  assert.equal(await readFile(join(project, "new.txt"), "utf8"), "new file\n");
+  await stat(join(project, "check-started"));
   assert.equal(client.frames.some((frame) =>
     frame.type === "extension_ui_request" && (frame.method === "select" || frame.method === "confirm")), false);
 });
@@ -189,6 +226,8 @@ test("a failing Check output reaches the Diagnosis and the confirmation shows th
   client.respondUi(selection, { value: selection.options![0] });
   const confirmation = await client.nextUi("confirm", client.frames.indexOf(selection));
   assert.match(confirmation.message!, /Check: printf 'check-output-marker'/);
+  assert.match(confirmation.message!, /Later Attempts may rewind to a different Step\./);
+  assert.doesNotMatch(confirmation.message!, /Every Attempt goes back to the same Step\./);
   client.respondUi(confirmation, { confirmed: false });
   await commandDone(client, beforeCommand);
 });
@@ -455,7 +494,7 @@ test("an Agent that never starts restores everything after the startup timeout",
   assert.equal((await client.command("get_tree")).data!.leafId, treeBefore.data!.leafId);
 });
 
-test("initial Check removes files created by a failing Check", async (t) => {
+test("a preview scan limit keeps files changed by the failing Check", async (t) => {
   const { client, project } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf first" } },
     { type: "text", text: "Original branch finished" },
@@ -469,12 +508,11 @@ test("initial Check removes files created by a failing Check", async (t) => {
     "for i in $(seq 0 51); do truncate -s 20971520 large-$i.bin; done; exit 1",
   );
   const selection = await client.nextUi("select", beforeCommand);
-  assert.equal(client.frames.some((frame) =>
-    frame.type === "extension_ui_request" && frame.method === "confirm"), false);
-  client.respondUi(selection, { cancelled: true });
+  client.respondUi(selection, { value: selection.options![0] });
+  const notice = await client.nextUi("notify", client.frames.indexOf(selection));
+  assert.match(notice.message!, /snapshot limit/i);
   await commandDone(client, beforeCommand);
-  await assert.rejects(stat(join(project, "large-0.bin")), { code: "ENOENT" });
-  await assert.rejects(stat(join(project, "large-51.bin")), { code: "ENOENT" });
+  assert.equal((await stat(join(project, "large-0.bin"))).size, 20 * 1024 * 1024);
 });
 
 test("Restore keeps a new oversized file and reports it", async (t) => {

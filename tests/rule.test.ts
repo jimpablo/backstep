@@ -163,6 +163,22 @@ test("--rule with a Check retries the same Step three times without Step 5", asy
   }
 });
 
+test("--rule confirmation says every Attempt returns to the same Step", async (t) => {
+  const { client } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "exit 1" } },
+    { type: "text", text: "Original branch finished" },
+  ], [], undefined, { BACKSTEP_TEST_DIAGNOSIS_MODEL: "0" });
+  await client.command("prompt", { message: "Please inspect the project." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await sendBackstep(client, "--rule false");
+  const confirmation = await client.nextUi("confirm", beforeCommand);
+  assert.match(confirmation.message!, /Every Attempt goes back to the same Step\./);
+  assert.doesNotMatch(confirmation.message!, /Later Attempts may rewind to a different Step\./);
+  client.respondUi(confirmation, { confirmed: false });
+  await commandDone(client, beforeCommand);
+});
+
 test("--rule selects a Step whose tool result isError is true", async (t) => {
   const { client, model } = await startBackstep(t, [
     { type: "tool", name: "read", arguments: { path: "missing.txt" } },
