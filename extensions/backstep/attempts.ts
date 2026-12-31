@@ -5,7 +5,7 @@ import type {
   SessionEntry,
 } from "@step-harness/coding-agent";
 import { runCheck, type CheckResult } from "./checks.js";
-import { restoreSnapshot, type FileSnapshot } from "./snapshots.js";
+import { restoreSnapshot, type FileChange, type FileSnapshot } from "./snapshots.js";
 import { collectSteps, conversationText } from "./steps.js";
 
 interface AgentSettledEvent {
@@ -53,20 +53,37 @@ export async function restoreState(
   } catch (error) {
     errors.push(`conversation could not be restored: ${String(error)}`);
   }
+  const files = await restoreFiles(ctx, snapshot);
+  if (files.error) errors.push(files.error);
+  if (files.skipped) errors.push(files.skipped);
+  return errors.length > 0 ? errors.join("; ") : undefined;
+}
+
+export interface FileRestoreResult {
+  error?: string;
+  skipped?: string;
+  changes: FileChange[];
+}
+
+export async function restoreFiles(
+  ctx: ExtensionCommandContext,
+  snapshot: FileSnapshot,
+): Promise<FileRestoreResult> {
+  const skipped: string[] = [];
   try {
     const changes = await restoreSnapshot(snapshot, ctx.cwd);
     const unreadable = changes.filter((change) => change.kind === "skipped" && change.reason === "unreadable");
     if (unreadable.length > 0) {
-      errors.push(`unreadable files were not restored: ${unreadable.map((change) => change.path).join(", ")}`);
+      skipped.push(`unreadable files were not restored: ${unreadable.map((change) => change.path).join(", ")}`);
     }
     const large = changes.filter((change) => change.kind === "skipped" && change.reason === "large");
     if (large.length > 0) {
-      errors.push(`files over 20 MB were not restored: ${large.map((change) => change.path).join(", ")}`);
+      skipped.push(`files over 20 MB were not restored: ${large.map((change) => change.path).join(", ")}`);
     }
+    return { skipped: skipped.join("; ") || undefined, changes };
   } catch (error) {
-    errors.push(`file restoration failed: ${String(error)}`);
+    return { error: `file restoration failed: ${String(error)}`, changes: [] };
   }
-  return errors.length > 0 ? errors.join("; ") : undefined;
 }
 
 export function createAttemptRunner(pi: ExtensionAPI) {

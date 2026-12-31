@@ -50,8 +50,11 @@ function candidateKey(candidate: Candidate): string {
 }
 
 function summaryMessage(entries: SummaryEntry[]): string {
-  const details = entries.map((entry) =>
-    `Attempt ${entry.number}: Step ${entry.step} — ${entry.result} (${entry.detail})`);
+  const details = entries.map((entry) => {
+    const detail = entry.detail.replace(/\\n/g, " ").replace(/\s+/g, " ").trim();
+    const shortDetail = detail.length > 160 ? `${detail.slice(0, 157)}...` : detail;
+    return `Attempt ${entry.number}: Step ${entry.step} — ${entry.result} (${shortDetail})`;
+  });
   return ["Attempts:", ...details].join("\n");
 }
 

@@ -325,6 +325,32 @@ test("a transient Agent failure restores everything and stops retrying", async (
   assert.ok(notices.some((frame) => /Rate limit exceeded.*restored/i.test(frame.message ?? "")));
 });
 
+test("the summary keeps each Attempt on one short line", async (t) => {
+  const { client } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([{ step: 1, quote: "printf broken > state.txt", hint: "Avoid the broken command." }]),
+    { type: "error", status: 500, message: `First line\nSecond line ${"x".repeat(300)}` },
+  ]);
+  await client.command("prompt", { message: "Change the file." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await sendBackstep(client, "false");
+  const { confirmation } = await chooseAndConfirm(client, beforeCommand);
+  await commandDone(client, beforeCommand);
+
+  const notices = noticesAfter(client, client.frames.indexOf(confirmation));
+  const summaries = notices.filter((frame) => /^Attempts:/.test(frame.message ?? ""));
+  assert.equal(summaries.length, 1);
+  const lines = summaries[0].message!.split("\n");
+  assert.equal(lines.length, 2);
+  assert.match(lines[1], /^Attempt 1: Step 1 — failed \(.+\.\.\.\)$/);
+  assert.match(lines[1], /First line/);
+  assert.match(lines[1], /Second line/);
+  assert.equal(lines[1].includes("x".repeat(300)), false);
+  assert.ok(lines[1].length < 240);
+});
+
 test("a conversation-damage Agent failure counts as failed and retries", async (t) => {
   const { client, model, project } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf one > state.txt" } },
