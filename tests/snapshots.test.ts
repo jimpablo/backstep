@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -12,6 +12,7 @@ import {
   pruneAllSnapshots,
   pruneSnapshots,
   rewindSnapshot,
+  restoreSnapshot,
   snapshotBase,
 } from "../extensions/backstep/snapshots.js";
 
@@ -99,6 +100,116 @@ test("a failed Rewind puts the current project state back", async (t) => {
 
   assert.equal(await readFile(join(project, "a.txt"), "utf8"), "user's later edit\n");
   await assert.rejects(readFile(join(locked, "z.txt")), { code: "ENOENT" });
+});
+
+test("Restore leaves unchanged files and their timestamps alone", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-restore-unchanged-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  await mkdir(project);
+  await writeFile(join(project, "a.txt"), "a\n");
+  await writeFile(join(project, "b.txt"), "b\n");
+  const snapshot = await captureSnapshot(project, join(directory, "snapshots"));
+  const old = new Date("2020-01-01T00:00:00Z");
+  await utimes(join(project, "a.txt"), old, old);
+  await utimes(join(project, "b.txt"), old, old);
+
+  assert.deepEqual(await restoreSnapshot(snapshot, project), []);
+
+  assert.equal((await stat(join(project, "a.txt"))).mtimeMs, old.getTime());
+  assert.equal((await stat(join(project, "b.txt"))).mtimeMs, old.getTime());
+});
+
+test("Restore writes only the file whose content changed", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-restore-changed-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  await mkdir(project);
+  await writeFile(join(project, "changed.txt"), "before\n");
+  await writeFile(join(project, "untouched.txt"), "untouched\n");
+  const snapshot = await captureSnapshot(project, join(directory, "snapshots"));
+  const old = new Date("2020-01-01T00:00:00Z");
+  await utimes(join(project, "untouched.txt"), old, old);
+  await writeFile(join(project, "changed.txt"), "after\n");
+
+  assert.deepEqual(await restoreSnapshot(snapshot, project), [
+    { path: "changed.txt", kind: "rewind" },
+  ]);
+
+  assert.equal(await readFile(join(project, "changed.txt"), "utf8"), "before\n");
+  assert.equal((await stat(join(project, "untouched.txt"))).mtimeMs, old.getTime());
+});
+
+test("a failed Restore keeps its snapshot and reports its location", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-restore-failure-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  await mkdir(project);
+  await writeFile(join(project, "a.txt"), "before\n");
+  const snapshot = await captureSnapshot(project, snapshots);
+  const object = snapshot.files["a.txt"];
+  assert.equal(object.kind, "file");
+  if (object.kind !== "file") return;
+  await writeFile(join(snapshots, "objects", object.hash), "damaged");
+  await writeFile(join(project, "a.txt"), "current\n");
+
+  await assert.rejects(restoreSnapshot(snapshot, project), (error: Error) => {
+    assert.match(error.message, /snapshot kept at/i);
+    assert.ok(error.message.includes(snapshot.directory));
+    return true;
+  });
+
+  assert.equal(await readFile(join(snapshot.directory, "manifest.json"), "utf8").then(() => true), true);
+  assert.equal(await readFile(join(project, "a.txt"), "utf8"), "current\n");
+});
+
+test("a failed Restore keeps a covered file that became oversized", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-restore-large-rollback-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  await mkdir(project);
+  await writeFile(join(project, "a.txt"), "before a\n");
+  await writeFile(join(project, "b.txt"), "before b\n");
+  const snapshot = await captureSnapshot(project, snapshots);
+  const object = snapshot.files["b.txt"];
+  assert.equal(object.kind, "file");
+  if (object.kind !== "file") return;
+  await writeFile(join(snapshots, "objects", object.hash), "damaged");
+  await writeFile(join(project, "a.txt"), "");
+  await truncate(join(project, "a.txt"), 20 * 1024 * 1024 + 1);
+  await writeFile(join(project, "b.txt"), "current b\n");
+
+  await assert.rejects(restoreSnapshot(snapshot, project));
+
+  assert.equal((await stat(join(project, "a.txt"))).size, 20 * 1024 * 1024 + 1);
+  assert.equal(await readFile(join(project, "b.txt"), "utf8"), "current b\n");
+});
+
+test("a failed Restore puts the current project state back", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backstep-force-restore-failure-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const project = join(directory, "project");
+  const snapshots = join(directory, "snapshots");
+  await mkdir(project);
+  await writeFile(join(project, "a.txt"), "before\n");
+  const snapshot = await captureSnapshot(project, snapshots);
+  const object = snapshot.files["a.txt"];
+  assert.equal(object.kind, "file");
+  if (object.kind !== "file") return;
+  await writeFile(join(snapshots, "objects", object.hash), "damaged");
+  await writeFile(join(project, "a.txt"), "current\n");
+  for (let index = 0; index < 52; index++) {
+    const path = join(project, `large-${index}.bin`);
+    await writeFile(path, "");
+    await truncate(path, 20 * 1024 * 1024);
+  }
+
+  await assert.rejects(restoreSnapshot(snapshot, project));
+
+  assert.equal(await readFile(join(project, "a.txt"), "utf8"), "current\n");
+  assert.equal((await stat(join(project, "large-0.bin"))).size, 20 * 1024 * 1024);
 });
 
 test("an unreadable file is reported as uncovered and is never deleted by a Rewind", async (t) => {

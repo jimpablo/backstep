@@ -1,0 +1,110 @@
+import type {
+  AssistantMessage,
+  ExtensionAPI,
+  ExtensionCommandContext,
+  SessionEntry,
+} from "@step-harness/coding-agent";
+import { runCheck, type CheckResult } from "./checks.js";
+import { restoreSnapshot, type FileSnapshot } from "./snapshots.js";
+
+interface AgentSettledEvent {
+  aborted?: boolean;
+  failure?: { kind?: string; reason?: string; message?: string };
+}
+
+export type AttemptResult =
+  | { kind: "passed" }
+  | { kind: "failed"; reason: "check" | "stopped" | "crash"; detail: string; restoreError?: string };
+
+interface AttemptOptions {
+  hint: string;
+  check: string;
+  restoreSnapshot: FileSnapshot;
+  previousLeaf: string;
+}
+
+function lastAssistant(ctx: ExtensionCommandContext): AssistantMessage | undefined {
+  const entries: SessionEntry[] = ctx.sessionManager.getBranch();
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
+    if (entry.type === "message" && entry.message?.role === "assistant") {
+      return entry.message as AssistantMessage;
+    }
+  }
+  return undefined;
+}
+
+export async function restoreState(
+  ctx: ExtensionCommandContext,
+  snapshot: FileSnapshot,
+  previousLeaf: string,
+): Promise<string | undefined> {
+  const errors: string[] = [];
+  try {
+    const navigation = await ctx.navigateTree(previousLeaf);
+    if (navigation.cancelled) errors.push("conversation could not be restored: tree navigation was cancelled");
+  } catch (error) {
+    errors.push(`conversation could not be restored: ${String(error)}`);
+  }
+  try {
+    const changes = await restoreSnapshot(snapshot, ctx.cwd);
+    const skipped = changes.filter((change) => change.kind === "skipped" && change.reason === "large");
+    if (skipped.length > 0) {
+      errors.push(`files over 20 MB were not restored: ${skipped.map((change) => change.path).join(", ")}`);
+    }
+  } catch (error) {
+    errors.push(`file restoration failed: ${String(error)}`);
+  }
+  return errors.length > 0 ? errors.join("; ") : undefined;
+}
+
+export function createAttemptRunner(pi: ExtensionAPI) {
+  let settledWaiter: ((event: AgentSettledEvent) => void) | undefined;
+
+  pi.on("agent_settled", (event) => {
+    const waiter = settledWaiter;
+    settledWaiter = undefined;
+    waiter?.(event as AgentSettledEvent);
+  });
+
+  return async function runAttempt(
+    ctx: ExtensionCommandContext,
+    options: AttemptOptions,
+  ): Promise<AttemptResult> {
+    const fail = async (reason: "check" | "stopped" | "crash", detail: string): Promise<AttemptResult> => {
+      const restoreError = await restoreState(ctx, options.restoreSnapshot, options.previousLeaf);
+      return { kind: "failed", reason, detail, restoreError };
+    };
+    const settled = new Promise<AgentSettledEvent>((resolve) => {
+      settledWaiter = resolve;
+    });
+
+    try {
+      pi.sendUserMessage(options.hint);
+    } catch (error) {
+      settledWaiter = undefined;
+      return fail("crash", `Backstep could not start the Attempt: ${String(error)}`);
+    }
+
+    const event = await settled;
+    const assistant = lastAssistant(ctx);
+    if (event.aborted || assistant?.stopReason === "aborted") {
+      return fail("stopped", "Backstep stopped during the Attempt.");
+    }
+    if (event.failure || assistant?.stopReason === "error") {
+      const detail = event.failure?.message ?? assistant?.errorMessage ?? "The Agent failed during the Attempt.";
+      return fail("crash", detail);
+    }
+
+    let check: CheckResult;
+    try {
+      check = await runCheck(options.check, ctx.cwd, ctx.signal);
+    } catch (error) {
+      return fail("crash", `Backstep could not run the Check: ${String(error)}`);
+    }
+    if (check.aborted) return fail("stopped", "Backstep stopped during the Attempt Check.");
+    if (check.exitCode === 0 && !check.timedOut) return { kind: "passed" };
+
+    return fail("check", check.timedOut ? "Check timed out." : `Check failed with exit code ${check.exitCode ?? "unknown"}.`);
+  };
+}

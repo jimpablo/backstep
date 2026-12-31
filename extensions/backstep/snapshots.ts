@@ -222,18 +222,27 @@ async function acquireCaptureLock(directory: string): Promise<CaptureLock> {
   throw new Error("Backstep timed out waiting for another snapshot capture to finish");
 }
 
-async function scanProject(root: string): Promise<ScanResult> {
+interface ScanOptions {
+  enforceLimits?: boolean;
+  includeLarge?: boolean;
+}
+
+async function scanProject(root: string, options: ScanOptions = {}): Promise<ScanResult> {
+  const enforceLimits = options.enforceLimits ?? true;
+  const includeLarge = options.includeLarge ?? false;
   const files: Record<string, FileRecord> = Object.create(null);
   const skipped: Record<string, SkippedPath> = Object.create(null);
   let fileCount = 0;
   let totalBytes = 0;
 
   function checkFile(size: number): void {
+    if (!enforceLimits) return;
     if (fileCount + 1 > MAX_FILES) throw new SnapshotLimitError("files", fileCount + 1);
     if (totalBytes + size > MAX_TOTAL_BYTES) throw new SnapshotLimitError("bytes", totalBytes + size);
   }
 
   function countFile(size: number): void {
+    if (!enforceLimits) return;
     fileCount++;
     totalBytes += size;
   }
@@ -276,7 +285,7 @@ async function scanProject(root: string): Promise<ScanResult> {
           }
         }
       } else if (entry.isFile()) {
-        if (stat.size > MAX_FILE_BYTES) {
+        if (stat.size > MAX_FILE_BYTES && !includeLarge) {
           skipped[name] = { reason: "large", size: stat.size, mtimeMs: stat.mtimeMs };
         } else {
           checkFile(stat.size);
@@ -464,19 +473,29 @@ export async function loadSnapshot(snapshotRoot: string, key: string, projectRoo
   return snapshot;
 }
 
-export async function captureSnapshot(projectRoot: string, snapshotRoot: string, key?: string): Promise<FileSnapshot> {
+export async function captureSnapshot(
+  projectRoot: string,
+  snapshotRoot: string,
+  key?: string,
+  options: { enforceLimits?: boolean; includeLarge?: boolean } = {},
+): Promise<FileSnapshot> {
   const root = resolve(projectRoot);
   await mkdir(snapshotRoot, { recursive: true, mode: 0o700 });
   await chmod(snapshotRoot, 0o700);
   const lock = await acquireCaptureLock(snapshotRoot);
   try {
-    return await captureSnapshotUnlocked(root, snapshotRoot, key);
+    return await captureSnapshotUnlocked(root, snapshotRoot, key, options);
   } finally {
     await lock.release();
   }
 }
 
-async function captureSnapshotUnlocked(root: string, snapshotRoot: string, key?: string): Promise<FileSnapshot> {
+async function captureSnapshotUnlocked(
+  root: string,
+  snapshotRoot: string,
+  key?: string,
+  options: { enforceLimits?: boolean; includeLarge?: boolean } = {},
+): Promise<FileSnapshot> {
   if (key) {
     try {
       return await loadSnapshot(snapshotRoot, key, root);
@@ -484,7 +503,7 @@ async function captureSnapshotUnlocked(root: string, snapshotRoot: string, key?:
       if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !(error instanceof InvalidSnapshotError)) throw error;
     }
   }
-  const snapshot = await scanProject(root);
+  const snapshot = await scanProject(root, { enforceLimits: options.enforceLimits, includeLarge: options.includeLarge });
   const directory = key
     ? snapshotDirectory(snapshotRoot, key)
     : await mkdtemp(join(snapshotRoot, "step-"));
@@ -533,11 +552,17 @@ async function captureSnapshotUnlocked(root: string, snapshotRoot: string, key?:
   return result;
 }
 
-function planChanges(snapshot: FileSnapshot, current: ScanResult): FileChange[] {
+function planChanges(
+  snapshot: FileSnapshot,
+  current: ScanResult,
+  options: { restore?: boolean } = {},
+): FileChange[] {
   const changes: FileChange[] = [];
   for (const [name, record] of Object.entries(snapshot.files)) {
     if (current.skipped[name]?.reason === "unreadable") {
       changes.push({ path: name, kind: "skipped", reason: "unreadable" });
+    } else if (options.restore && current.skipped[name]?.reason === "large") {
+      changes.push({ path: name, kind: "rewind" });
     } else if (!sameFile(current.files[name], record)) {
       changes.push({ path: name, kind: "rewind" });
     }
@@ -552,7 +577,11 @@ function planChanges(snapshot: FileSnapshot, current: ScanResult): FileChange[] 
   }
   for (const [name, after] of Object.entries(current.skipped)) {
     if (!snapshot.skipped[name] && !snapshot.files[name]) {
-      changes.push({ path: name, kind: "skipped", reason: after.reason });
+      changes.push({
+        path: name,
+        kind: "skipped",
+        reason: after.reason,
+      });
     }
   }
   for (const change of changes) {
@@ -561,6 +590,7 @@ function planChanges(snapshot: FileSnapshot, current: ScanResult): FileChange[] 
       const samePath = change.path === skippedPath;
       const nested = change.path.startsWith(`${skippedPath}/`) || skippedPath.startsWith(`${change.path}/`);
       if (samePath || nested) {
+        if (options.restore && samePath && skipped.reason === "large" && snapshot.files[change.path]) continue;
         throw new SkippedPathConflictError(change.path, skippedPath, skipped.reason);
       }
     }
@@ -695,28 +725,50 @@ async function applySnapshot(snapshot: FileSnapshot, changes: FileChange[]): Pro
   }
 }
 
-export async function rewindSnapshot(snapshot: FileSnapshot, projectRoot: string): Promise<FileChange[]> {
+export async function rewindSnapshot(
+  snapshot: FileSnapshot,
+  projectRoot: string,
+  options: { restore?: boolean } = {},
+): Promise<FileChange[]> {
   if (resolve(projectRoot) !== snapshot.root) throw new Error("Snapshot belongs to a different project");
   const recoveryRoot = await mkdtemp(join(tmpdir(), "backstep-rewind-"));
+  let keepRecovery = false;
   try {
-    const recovery = await captureSnapshot(snapshot.root, recoveryRoot);
-    const current = await scanProject(snapshot.root);
-    const changes = planChanges(snapshot, current);
+    const scanOptions = { enforceLimits: !options.restore };
+    const recovery = await captureSnapshot(snapshot.root, recoveryRoot, undefined, {
+      ...scanOptions,
+      includeLarge: options.restore,
+    });
+    const current = await scanProject(snapshot.root, scanOptions);
+    const changes = planChanges(snapshot, current, { restore: options.restore });
     try {
       await applySnapshot(snapshot, changes);
     } catch (error) {
       try {
-        await applySnapshot(recovery, planChanges(recovery, await scanProject(snapshot.root)));
+        await applySnapshot(recovery, planChanges(recovery, await scanProject(snapshot.root, {
+          ...scanOptions,
+          includeLarge: options.restore,
+        })));
       } catch (recoveryError) {
+        keepRecovery = true;
         throw new AggregateError(
           [error, recoveryError],
-          `Backstep could not rewind project files (${String(error)}); restoring the current files also failed (${String(recoveryError)})`,
+          `Backstep could not rewind project files (${String(error)}); restoring the current files also failed (${String(recoveryError)}). Recovery kept at ${recoveryRoot}`,
         );
       }
       throw error;
     }
     return changes;
+  } catch (error) {
+    if (options.restore) {
+      throw new Error(`${String(error)}. Snapshot kept at ${snapshot.directory}`, { cause: error });
+    }
+    throw error;
   } finally {
-    await rm(recoveryRoot, { recursive: true, force: true });
+    if (!keepRecovery) await rm(recoveryRoot, { recursive: true, force: true });
   }
+}
+
+export async function restoreSnapshot(snapshot: FileSnapshot, projectRoot: string): Promise<FileChange[]> {
+  return rewindSnapshot(snapshot, projectRoot, { restore: true });
 }

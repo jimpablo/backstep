@@ -64,6 +64,7 @@ declare module "@step-harness/coding-agent" {
     ui: ExtensionUIContext;
     model?: AvailableModel;
     modelRegistry: ModelRegistry;
+    signal?: AbortSignal;
   }
 
   export interface ExtensionCommandContext extends ExtensionContext {
@@ -103,7 +104,8 @@ declare module "@step-harness/coding-agent" {
     sendUserMessage(message: string): void;
     on(event: "session_before_tree", handler: () => Promise<{ cancel?: boolean } | void>): void;
     on(event: "session_start", handler: (event: unknown, ctx: ExtensionContext) => void | Promise<void>): void;
-    on(event: "tool_call", handler: (event: unknown, ctx: ExtensionContext) => void | Promise<void>): void;
+    on(event: "tool_call", handler: (event: unknown, ctx: ExtensionContext) => void | { block?: boolean; reason?: string } | Promise<void | { block?: boolean; reason?: string }>): void;
+    on(event: "agent_settled", handler: (event: unknown, ctx: ExtensionContext) => void | Promise<void>): void;
     registerCommand(name: string, command: {
       description: string;
       handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> | void;

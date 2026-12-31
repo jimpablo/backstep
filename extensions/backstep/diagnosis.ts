@@ -98,6 +98,7 @@ async function requestDiagnosis(
   transcript: string,
   stuck: boolean,
   retry = false,
+  checkOutput?: string,
 ): Promise<RawDiagnosis> {
   const model = diagnosisModel(ctx);
   if (!model) throw new Error("Step 5 model is not available in this session.");
@@ -107,6 +108,7 @@ async function requestDiagnosis(
   const retryNote = retry
     ? "\nNo Candidate in the previous reply had a quote found in the parsed Step content. Return a new Diagnosis with valid quotes."
     : "";
+  const checkText = checkOutput === undefined ? "" : `\n\nCheck output:\n${checkOutput}`;
   try {
     const response = await ctx.modelRegistry.complete(
       model,
@@ -114,7 +116,7 @@ async function requestDiagnosis(
         systemPrompt: SYSTEM_PROMPT,
         messages: [{
           role: "user",
-          content: `Stuck Conversation: ${stuck ? "yes" : "no"}${retryNote}\n\n${transcript}`,
+          content: `Stuck Conversation: ${stuck ? "yes" : "no"}${retryNote}\n\n${transcript}${checkText}`,
           timestamp: Date.now(),
         } satisfies UserMessage],
       },
@@ -139,7 +141,11 @@ async function requestDiagnosis(
   }
 }
 
-export async function diagnose(ctx: ExtensionContext, steps: Step[]): Promise<DiagnosisResult> {
+export async function diagnose(
+  ctx: ExtensionContext,
+  steps: Step[],
+  checkOutput?: string,
+): Promise<DiagnosisResult> {
   const branch = ctx.sessionManager.getBranch();
   const assistants = branch
     .filter((entry) => entry.type === "message" && entry.message?.role === "assistant")
@@ -148,10 +154,10 @@ export async function diagnose(ctx: ExtensionContext, steps: Step[]): Promise<Di
   const transcript = conversationText(branch, steps);
 
   try {
-    let raw = await requestDiagnosis(ctx, transcript, stuck);
+    let raw = await requestDiagnosis(ctx, transcript, stuck, false, checkOutput);
     let candidates = validCandidates(raw, steps);
     if (candidates.length === 0) {
-      raw = await requestDiagnosis(ctx, transcript, stuck, true);
+      raw = await requestDiagnosis(ctx, transcript, stuck, true, checkOutput);
       candidates = validCandidates(raw, steps);
       if (candidates.length === 0) {
         return {

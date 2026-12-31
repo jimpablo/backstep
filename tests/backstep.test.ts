@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, readdir, rm, stat, truncate, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -197,20 +197,28 @@ test("a cancelled conversation restoration is reported after a file failure", as
   assert.notEqual(treeAfter.data!.leafId, treeBefore.data!.leafId);
 });
 
-test("cancelling the selection changes nothing", async (t) => {
-  const { client, model } = await startBackstep(t, [
+test("cancelling the selection keeps edits and new files without touching other files", async (t) => {
+  const { client, model, project } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf first" } },
     { type: "text", text: "Original branch finished" },
     diagnosis([{ step: 1, quote: "printf first" }]),
-  ]);
+  ], [], async (directory) => {
+    await writeFile(join(directory, "changed.txt"), "before\n");
+    await writeFile(join(directory, "untouched.txt"), "untouched\n");
+    const old = new Date("2020-01-01T00:00:00Z");
+    await utimes(join(directory, "untouched.txt"), old, old);
+  });
   await client.command("prompt", { message: "Please inspect the project." });
   await client.settledAfter(-1);
   const messagesBefore = await client.command("get_messages");
   const treeBefore = await client.command("get_tree");
+  const untouchedBefore = await stat(join(project, "untouched.txt"));
 
   const beforeCommand = client.frames.length - 1;
   client.send("prompt", { message: "/backstep" });
   const selection = await client.nextUi("select", beforeCommand);
+  await writeFile(join(project, "changed.txt"), "user edit\n");
+  await writeFile(join(project, "new.txt"), "new file\n");
   client.respondUi(selection, { cancelled: true });
   await client.waitFor(
     (frame) => frame.type === "response" && frame.command === "prompt"
@@ -218,6 +226,9 @@ test("cancelling the selection changes nothing", async (t) => {
     "cancelled command response",
   );
 
+  assert.equal(await readFile(join(project, "changed.txt"), "utf8"), "user edit\n");
+  assert.equal(await readFile(join(project, "new.txt"), "utf8"), "new file\n");
+  assert.equal((await stat(join(project, "untouched.txt"))).mtimeMs, untouchedBefore.mtimeMs);
   const messagesAfter = await client.command("get_messages");
   const treeAfter = await client.command("get_tree");
   assert.deepEqual(messagesAfter.data, messagesBefore.data);
@@ -414,14 +425,14 @@ test("a project that grows past the scan limit gets a notice instead of an exten
 
   const beforeCommand = client.frames.length - 1;
   client.send("prompt", { message: "/backstep" });
-  const selection = await client.nextUi("select", beforeCommand);
-  client.respondUi(selection, { value: selection.options![0] });
-  const notice = await client.nextUi("notify", client.frames.indexOf(selection));
+  const notice = await client.nextUi("notify", beforeCommand);
 
   assert.match(notice.message!, /snapshot limit/i);
   assert.equal(notice.notifyType, "warning");
   assert.equal(client.frames.some((frame) => frame.type === "extension_error"), false);
+  assert.equal(client.frames.some((frame) => frame.type === "extension_ui_request" && frame.method === "select"), false);
   assert.equal(client.frames.some((frame) => frame.type === "extension_ui_request" && frame.method === "confirm"), false);
+
   await client.waitFor(
     (frame) => frame.type === "response" && frame.command === "prompt"
       && client.frames.indexOf(frame) > client.frames.indexOf(notice),
