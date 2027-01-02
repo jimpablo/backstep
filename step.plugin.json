@@ -1,6 +1,6 @@
 {
   "id": "backstep",
   "name": "Backstep",
-  "description": "Rewind a Step Code conversation to a Step chosen by a person.",
+  "description": "Find the Step that went wrong with Step 5, go back to before it, and check the result.",
   "version": "0.1.0"
 }

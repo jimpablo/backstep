@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
@@ -23,6 +23,29 @@ async function prepare(t: test.TestContext, example: string) {
   await exec(process.execPath, [join(root, "examples/setup.mjs"), example, project]);
   return project;
 }
+
+async function textFiles(directory: string): Promise<string[]> {
+  const files: string[] = [];
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) files.push(...await textFiles(path));
+    else if (entry.isFile() && !entry.name.endsWith(".png")) files.push(path);
+  }
+  return files;
+}
+
+test("example projects omit README and setup context from text files", async (t) => {
+  for (const example of ["stuck-conversation", "lost-files"]) {
+    const project = await prepare(t, example);
+    const files = await textFiles(project);
+    assert.ok(!files.some((file) => basename(file) === "README.md"), `${example} should not include a README`);
+    for (const file of files) {
+      const content = await readFile(file);
+      assert.equal(content.includes(0), false, `${file} should be a text file`);
+      assert.doesNotMatch(content.toString("utf8"), /Backstep|demo|intentional/i, `${file} should not reveal example context`);
+    }
+  }
+});
 
 test("setup prepares stuck-conversation with a failing badge test", async (t) => {
   const project = await prepare(t, "stuck-conversation");

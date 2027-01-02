@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Rewind a Step Code conversation to a Faulty Step chosen by Step 5.",
+  "description": "Find the Step that went wrong with Step 5, go back to before it, and check the result.",
   "pi": {
     "extensions": ["./extensions/backstep/index.ts"]
   },

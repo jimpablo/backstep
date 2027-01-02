@@ -4,7 +4,7 @@ This example was made deliberately to demonstrate Backstep. The destructive comm
 
 ## Before you start
 
-Install Backstep in the new project folder before pasting the Agent prompt. Steps from before Backstep was installed have no file snapshots and cannot be selected.
+Install Backstep first, then start a new Step Code session in the new project folder. Steps from before Backstep was installed have no file snapshots and cannot be selected.
 
 ## Setup
 

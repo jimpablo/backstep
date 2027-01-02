@@ -34,7 +34,7 @@ if (existsSync(target)) {
 }
 
 mkdirSync(dirname(target), { recursive: true });
-cpSync(join(examples, name), target, { recursive: true });
+cpSync(join(examples, name), target, { recursive: true, filter: (source) => basename(source) !== "README.md" });
 
 if (name === "stuck-conversation") {
   execFileSync(process.execPath, ["make-badge.mjs"], { cwd: target, stdio: "inherit" });

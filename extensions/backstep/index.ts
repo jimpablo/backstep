@@ -159,7 +159,7 @@ export default function backstep(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("backstep", {
-    description: "Go back to a Step you choose and carry on",
+    description: "Find the Step that went wrong with Step 5, go back to before it, and check the result.",
     handler: async (args, ctx) => {
       if (args.trim() === "stop") {
         stopBackstep(ctx);
