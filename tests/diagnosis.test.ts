@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, readdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { confirmSelection, startBackstep } from "./backstep-harness.js";
@@ -442,6 +442,66 @@ test("Diagnosis omits file changes when a scan cannot read a changed file", asyn
   const selection = await client.nextUi("select", beforeCommand);
   const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
   assert.doesNotMatch(messages.find((message) => message.role === "user")!.content, /Project files after this Step:/);
+  client.respondUi(selection, { cancelled: true });
+  await commandDone(client, beforeCommand);
+});
+
+test("Diagnosis keeps comparable file changes when other paths cannot be compared", async (t) => {
+  const shellCommand = "chmod 000 secret.txt; chmod 000 locked; truncate -s 20971521 large.bin; rm deleted.txt; printf after > changed.txt; printf new > added.txt";
+  const { client, model, project } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: shellCommand } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([candidate(1, "rm deleted.txt")]),
+  ], [], async (project) => {
+    await writeFile(join(project, "secret.txt"), "secret\n");
+    await writeFile(join(project, "large.bin"), "before\n");
+    await writeFile(join(project, "deleted.txt"), "delete me\n");
+    await writeFile(join(project, "changed.txt"), "before\n");
+    await mkdir(join(project, "locked"));
+    await writeFile(join(project, "locked", "inside.txt"), "inside\n");
+  });
+  await client.command("prompt", { message: "Change the files." });
+  await client.settledAfter(-1);
+
+  try {
+    const beforeCommand = await command(client);
+    const selection = await client.nextUi("select", beforeCommand);
+    const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
+    const request = messages.find((message) => message.role === "user")!.content;
+    const step = request.slice(request.indexOf("Step 1:"), request.indexOf("Assistant: Original branch finished"));
+    const fileChanges = step.match(/Project files after this Step:.*/)?.[0] ?? "";
+    assert.match(fileChanges, /deleted deleted\.txt; changed changed\.txt; added added\.txt/);
+    assert.doesNotMatch(fileChanges, /secret\.txt|locked|large\.bin/);
+    client.respondUi(selection, { cancelled: true });
+    await commandDone(client, beforeCommand);
+  } finally {
+    await chmod(join(project, "locked"), 0o700);
+    await chmod(join(project, "secret.txt"), 0o600);
+  }
+});
+
+test("Diagnosis does not report newly comparable paths as added", async (t) => {
+  const shellCommand = "rm important.txt; truncate -s 0 large.bin";
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: shellCommand } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([candidate(1, "rm important.txt")]),
+  ], [], async (project) => {
+    await writeFile(join(project, "important.txt"), "important\n");
+    await writeFile(join(project, "large.bin"), "");
+    await truncate(join(project, "large.bin"), 20 * 1024 * 1024 + 1);
+  });
+  await client.command("prompt", { message: "Change the files." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await command(client);
+  const selection = await client.nextUi("select", beforeCommand);
+  const messages = model.requests.at(-1)!.messages as Array<{ role: string; content: string }>;
+  const request = messages.find((message) => message.role === "user")!.content;
+  const step = request.slice(request.indexOf("Step 1:"), request.indexOf("Assistant: Original branch finished"));
+  const fileChanges = step.match(/Project files after this Step:.*/)?.[0] ?? "";
+  assert.match(fileChanges, /deleted important\.txt/);
+  assert.doesNotMatch(fileChanges, /large\.bin/);
   client.respondUi(selection, { cancelled: true });
   await commandDone(client, beforeCommand);
 });

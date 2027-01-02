@@ -4,7 +4,7 @@ import type {
   TextContent,
   UserMessage,
 } from "@step-harness/coding-agent";
-import { projectFileChanges, scanProjectFiles, type ProjectFileScan } from "./snapshots.js";
+import { projectFileChanges, type ProjectFileScan } from "./snapshots.js";
 import { conversationText, formatProjectFileChanges, type Step } from "./steps.js";
 
 const SYSTEM_PROMPT = `You diagnose a failed coding-agent run.
@@ -59,6 +59,7 @@ export interface DiagnosisOptions {
   signal?: AbortSignal;
   attempts?: AttemptFeedback[];
   unusedCandidates?: Candidate[];
+  projectFiles?: ProjectFileScan;
 }
 
 export type DiagnosisResult =
@@ -238,15 +239,10 @@ export async function diagnose(
       const snapshot = orderedGroups[index + 1][0].snapshot;
       after = snapshot ? { files: snapshot.files, skipped: snapshot.skipped } : undefined;
     } else {
-      try {
-        after = await scanProjectFiles(ctx.cwd);
-      } catch {
-        continue;
-      }
+      after = options.projectFiles;
     }
     if (!after) continue;
     const changes = projectFileChanges(before, after);
-    if (!changes) continue;
     const formatted = formatProjectFileChanges(changes);
     if (formatted) projectChanges.set(group[0].entryId, formatted);
   }

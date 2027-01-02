@@ -146,6 +146,80 @@ test("the second Attempt learns from the first and can pass", async (t) => {
   void selection;
 });
 
+test("Diagnosis reuses the pre-Check scan across Attempts", async (t) => {
+  const check = 'printf check >> check-created.txt; if [ "$(cat state.txt)" = fixed ]; then exit 0; fi; echo "check saw $(cat state.txt)"; exit 1';
+  const { client, model, project } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt" } },
+    { type: "tool", name: "bash", arguments: { command: "printf original > original.txt" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([
+      { step: 1, quote: "printf broken > state.txt", hint: "Avoid the first command." },
+      { step: 2, quote: "printf original > original.txt", hint: "Avoid the second command." },
+    ]),
+    { type: "tool", name: "bash", arguments: { command: "printf attempt-one > state.txt; printf attempt-one > original.txt" } },
+    { type: "text", text: "First Attempt finished" },
+    diagnosis([
+      { step: 2, quote: "printf original > original.txt", hint: "Use the second Step." },
+    ]),
+    { type: "tool", name: "bash", arguments: { command: "printf fixed > state.txt; printf fixed > original.txt" } },
+    { type: "text", text: "Second Attempt finished" },
+  ], [], async (directory) => {
+    await writeFile(join(directory, "state.txt"), "before\n");
+    await writeFile(join(directory, "original.txt"), "before\n");
+  });
+  await client.command("prompt", { message: "Change the files." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await sendBackstep(client, check);
+  await chooseAndConfirm(client, beforeCommand);
+  await commandDone(client, beforeCommand);
+
+  assert.equal(await readFile(join(project, "state.txt"), "utf8"), "fixed");
+  for (const index of [3, 6]) {
+    const messages = model.requests[index].messages as Array<{ role: string; content: string }>;
+    const request = messages.find((message) => message.role === "user")!.content;
+    assert.doesNotMatch(request, /Project files after this Step:.*check-created\.txt/);
+  }
+});
+
+test("parallel Agent actions do not include the Step group notice", async (t) => {
+  const check = 'if [ "$(cat state.txt)" = fixed ]; then exit 0; fi; exit 1';
+  const { client, model } = await startBackstep(t, [
+    { type: "tool", name: "bash", arguments: { command: "printf broken > state.txt" } },
+    { type: "tool", name: "bash", arguments: { command: "printf original > original.txt" } },
+    { type: "text", text: "Original branch finished" },
+    diagnosis([
+      { step: 1, quote: "printf broken > state.txt", hint: "Avoid the first command." },
+      { step: 2, quote: "printf original > original.txt", hint: "Avoid the second command." },
+    ]),
+    { type: "tools", calls: [
+      { name: "bash", arguments: { command: "printf attempt-one > state.txt" } },
+      { name: "bash", arguments: { command: "printf parallel > parallel.txt" } },
+    ] },
+    { type: "text", text: "First Attempt finished" },
+    diagnosis([
+      { step: 2, quote: "printf original > original.txt", hint: "Use the second Step." },
+    ]),
+    { type: "tool", name: "bash", arguments: { command: "printf fixed > state.txt; printf fixed > original.txt" } },
+    { type: "text", text: "Second Attempt finished" },
+  ], [], async (directory) => {
+    await writeFile(join(directory, "state.txt"), "before\n");
+    await writeFile(join(directory, "original.txt"), "before\n");
+  });
+  await client.command("prompt", { message: "Change the files." });
+  await client.settledAfter(-1);
+
+  const beforeCommand = await sendBackstep(client, check);
+  await chooseAndConfirm(client, beforeCommand);
+  await commandDone(client, beforeCommand);
+
+  const messages = model.requests[6].messages as Array<{ role: string; content: string }>;
+  const request = messages.find((message) => message.role === "user")!.content;
+  assert.match(request, /Agent actions:\nAction 1: bash/);
+  assert.match(request, /Action 2: bash/);
+  assert.doesNotMatch(request, /Steps 1-2 ran together\. Going back to any of them undoes all of them\./);
+});
+
 test("three failed Attempts restore the confirmed conversation and files", async (t) => {
   const { client, model, project } = await startBackstep(t, [
     { type: "tool", name: "bash", arguments: { command: "printf one > state.txt" } },

@@ -140,7 +140,7 @@ export function conversationText(
       const text = contentText(message.content);
       if (text) messages.push(`Assistant: ${shorten(text)}`);
       const entrySteps = stepsByEntry.get(entry.id) ?? [];
-      if (entrySteps.length > 1) {
+      if (entrySteps.length > 1 && stepLabel === "Step") {
         messages.push(`Steps ${entrySteps[0].number}-${entrySteps.at(-1)!.number} ran together. Going back to any of them undoes all of them.`);
       }
       const renderedSteps = entrySteps.map((step) => {

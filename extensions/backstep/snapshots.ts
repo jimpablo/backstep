@@ -332,30 +332,25 @@ export interface ProjectFileScan {
   skipped: FileSnapshot["skipped"];
 }
 
-function sameSkipped(
-  left: FileSnapshot["skipped"][string] | undefined,
-  right: FileSnapshot["skipped"][string] | undefined,
-): boolean {
-  return left?.reason === right?.reason && left?.size === right?.size && left?.mtimeMs === right?.mtimeMs;
-}
-
 export function projectFileChanges(
   before: FileSnapshot,
   after: ProjectFileScan,
-): ProjectFileChanges | undefined {
-  for (const [name, skipped] of Object.entries(after.skipped)) {
-    if (skipped.reason !== "large" && skipped.reason !== "unreadable") continue;
-    if (!sameSkipped(before.skipped[name], skipped)) return undefined;
+): ProjectFileChanges {
+  const incomparable: Record<string, SkippedPath> = Object.create(null);
+  for (const skipped of [before.skipped, after.skipped]) {
+    for (const [name, reason] of Object.entries(skipped)) {
+      if (reason.reason === "large" || reason.reason === "unreadable") incomparable[name] = reason;
+    }
   }
-  for (const name of Object.keys(before.skipped)) {
-    const skipped = before.skipped[name];
-    if (skipped.reason !== "large" && skipped.reason !== "unreadable") continue;
-    if (Object.keys(after.files).some((file) => isCoveredBySkippedPath({ [name]: skipped }, file))) return undefined;
-  }
-  const deleted = Object.keys(before.files).filter((name) => !after.files[name]).sort((a, b) => a.localeCompare(b));
-  const added = Object.keys(after.files).filter((name) => !before.files[name]).sort((a, b) => a.localeCompare(b));
+  const canCompare = (name: string): boolean => !isCoveredBySkippedPath(incomparable, name);
+  const deleted = Object.keys(before.files)
+    .filter((name) => canCompare(name) && !after.files[name])
+    .sort((a, b) => a.localeCompare(b));
+  const added = Object.keys(after.files)
+    .filter((name) => canCompare(name) && !before.files[name])
+    .sort((a, b) => a.localeCompare(b));
   const changed = Object.keys(before.files)
-    .filter((name) => after.files[name] && !sameFile(before.files[name], after.files[name]))
+    .filter((name) => canCompare(name) && after.files[name] && !sameFile(before.files[name], after.files[name]))
     .sort((a, b) => a.localeCompare(b));
   return { deleted, changed, added };
 }

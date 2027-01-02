@@ -14,10 +14,12 @@ import {
   rewindSnapshot,
   snapshotBase,
   snapshotRoot,
+  scanProjectFiles,
   SkippedPathConflictError,
   SnapshotLimitError,
   type FileChange,
   type FileSnapshot,
+  type ProjectFileScan,
 } from "./snapshots.js";
 import { collectSteps, type Step } from "./steps.js";
 
@@ -242,6 +244,15 @@ export default function backstep(pi: ExtensionAPI): void {
         nextCandidate = async () => ({ candidate });
       }
 
+      let projectFiles: ProjectFileScan | undefined;
+      if (!rule) {
+        try {
+          projectFiles = await scanProjectFiles(ctx.cwd);
+        } catch {
+          // A failed scan only omits the final project-file change section.
+        }
+      }
+
       let checkOutput: string | undefined;
       if (check) {
         ctx.ui.notify(`Running Check: ${check}`, "info");
@@ -270,7 +281,7 @@ export default function backstep(pi: ExtensionAPI): void {
           return;
         }
         ctx.ui.notify("Backstep is asking Step 5 for a Diagnosis.", "info");
-        const diagnosis = await diagnose(ctx, steps, checkOutput, { signal: controller.signal });
+        const diagnosis = await diagnose(ctx, steps, checkOutput, { signal: controller.signal, projectFiles });
         if (controller.signal.aborted) {
           ctx.ui.notify("Backstep stopped. Nothing changed.", "info");
           return;
@@ -329,6 +340,7 @@ export default function backstep(pi: ExtensionAPI): void {
             signal,
             attempts,
             unusedCandidates,
+            projectFiles,
           });
           if (nextDiagnosis.kind === "diagnosis") {
             const fromDiagnosis = nextDiagnosis.candidates.find((item) => !isUsed(item));
