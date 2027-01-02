@@ -36,7 +36,7 @@ Tokens cover the Diagnosis and the Attempts, not the run before the command. Cos
 
 ## What the two examples show
 
-We checked all 12 records by hand:
+Claude Code read the records of all 12 runs. They show:
 
 - `stuck-conversation`: `--rule` returns to the same message as Step 5. This message reads several files in parallel, so the shown Step name may be `package.json`. But there is no Hint, so the Agent opens `badge.png` every time and gets HTTP 400 again. The Hint makes the difference.
 - `lost-files`: `--rule` returns to the failed `npm run build`, but `.cache` is already gone then, so no run can pass. Step 5 picks the earlier `npm run clean`. The choice of Step makes the difference.
