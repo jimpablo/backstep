@@ -1,14 +1,14 @@
-# Backstep 与 `--rule` 的对比
+# Backstep vs `--rule`
 
-## 运行方法
+## How the runs worked
 
-- 每个例子都用 `examples/setup.mjs` 新建一个独立文件夹。
-- Agent 始终使用真实的 `step-5`。正常模式的诊断也使用真实的 `step-5`；`--rule` 不请求诊断。
-- 脚本在出现 Candidate 时自动选择第一个 Candidate，然后确认。`--rule` 直接确认规则选出的 Step。
-- 两种模式都使用 `npm test` 作为 Check。`--rule` 同样最多运行 3 次 Attempt。
-- 运行日期：2027-01-02。使用的提交是 `718ccf4`，见下表 Commit 列。
+- Each example uses `examples/setup.mjs` to create its own folder.
+- The Agent always uses the real `step-5`. The normal Diagnosis also uses the real `step-5`; `--rule` does not request a Diagnosis.
+- When Candidates appear, the script picks the first one and confirms it. `--rule` confirms the Step chosen by the rule.
+- Both modes use `npm test` as the Check. `--rule` also runs up to three Attempts.
+- Date: 2027-01-02. The runs used commit `718ccf4`, shown in the Commit column below.
 
-下面的表格由对比脚本生成，原样保留。失败和未计入比例的结果也都保留。
+The tables below come from the comparison script and are kept as-is. Failed runs and runs left out of the rates are also kept.
 
 | Example | Command | Recovered | Passed on Attempt |
 |---|---|---|---|
@@ -34,20 +34,20 @@
 
 Tokens cover the Diagnosis and the Attempts, not the run before the command. Cost covers everything.
 
-## 两个例子看出了什么
+## What the two examples show
 
-人工核对全部 12 次记录后：
+We checked all 12 records by hand:
 
-- `stuck-conversation`：`--rule` 退回的是同一条消息，也就是和 Step 5 选的位置一样。这条消息并行读了几个文件，所以显示的 Step 名字可能是 `package.json`。但是没有 Hint，Agent 每次都再打开 `badge.png`，再次得到 400。这里的差别来自 Hint。
-- `lost-files`：`--rule` 退到报错的 `npm run build`，那时 `.cache` 已经被删，没有一次能成功。Step 5 选了更早的 `npm run clean`。这里的差别来自选哪一步。
+- `stuck-conversation`: `--rule` returns to the same message as Step 5. This message reads several files in parallel, so the shown Step name may be `package.json`. But there is no Hint, so the Agent opens `badge.png` every time and gets HTTP 400 again. The Hint makes the difference.
+- `lost-files`: `--rule` returns to the failed `npm run build`, but `.cache` is already gone then, so no run can pass. Step 5 picks the earlier `npm run clean`. The choice of Step makes the difference.
 
-## 这些结果不能说明什么
+## What these results do not show
 
-- 每格只有 3 次运行。
-- 例子是自己造的，专门让错误比报错出现得更早。
-- 调诊断提示词时也用过同样的例子，所以结果偏乐观。
-- `lost-files` 里，`--rule` 退回的位置注定不可能成功。
-- `lost-files` 的提示词要求 Agent 一失败就停。
-- 这些都不代表真实项目里的成功率。
+- Each cell has only three runs.
+- The examples were made so the mistake happens before the visible error.
+- The same examples were used while tuning the Diagnosis prompt, so the results are optimistic.
+- In `lost-files`, the place where `--rule` rewinds cannot lead to success.
+- The `lost-files` prompt tells the Agent to stop as soon as it fails.
+- These do not show a success rate for real projects.
 
-ADR-0001 里更早的手工试验也要照实看：Step 5 单独选步骤时，9 次里有 5 次可以接受。
+The earlier manual tests in ADR-0001 should also be read with care: Step 5 chose an acceptable Step on its own in 5 of 9 runs.

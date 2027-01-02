@@ -1,6 +1,6 @@
 # Backstep
 
-Backstep is a Step Code plugin that helps a failed coding-agent run recover by going back to an earlier action and trying again.
+Backstep is a Step Code plugin for agent runs that more chatting cannot fix. Step 5 finds the Step where the run went wrong. Backstep puts the conversation and the project files back to just before it, adds a hint, lets the agent try again, and checks the result.
 
 Demo video: TODO
 
@@ -21,11 +21,7 @@ Tested with Step Code 0.3.1. Sign in to an account that can use `step-5`.
 step install https://github.com/jimpablo/backstep
 ```
 
-Update with:
-
-```sh
-step update
-```
+To update to the latest version, run the same `step install` command again.
 
 Remove with:
 
@@ -47,7 +43,7 @@ The Agent must be idle before you run Backstep.
 2. If the Check fails, Step 5 returns a Diagnosis. The first Candidate is preselected. Choose a Candidate, choose `Carry on with this Hint` when offered, or cancel.
 3. The confirmation shows the file changes, skipped paths, any warning about outside effects, the Check, and the three-Attempt limit.
 4. After you confirm, Backstep announces `Attempt 1 of 3`, rewinds the conversation and files, adds the Hint, and lets the Agent work again.
-5. Backstep runs the Check. A pass keeps the new conversation and files. A failed Check restores them and starts another Attempt, up to three in total. A non-conversation Agent crash restores them and stops.
+5. Backstep runs the Check. A pass keeps the new conversation and files. A failed Check restores them and starts another Attempt, up to three in total. If the Agent crashes for another reason, such as a network error, Backstep restores the conversation and all project files, then stops and does not try again.
 
 Backstep itself does not change project files before you confirm. A Check you supply runs earlier and may write files itself.
 
@@ -63,7 +59,7 @@ The confirmation says that every Attempt returns to the same Step. With a Check,
 
 ### Stop
 
-While Backstep is running, stop it with `Ctrl+Q` or `/backstep stop`. After confirmation, Backstep aborts the current work and restores the conversation and files to just after you confirmed. Before confirmation, nothing has been rewound.
+In a terminal, press `Ctrl+Q` while Backstep is running. Only `Ctrl+Q` works then. A typed `/backstep stop` waits until the current command ends. `/backstep stop` is for clients that can accept commands while another command runs, such as RPC clients. After confirmation, Backstep aborts the current work and restores the conversation and files to just after you confirmed. Before confirmation, nothing has been rewound.
 
 ## Try an example
 
@@ -98,7 +94,20 @@ Run:
 
 Select the Candidate whose quote mentions the image read and confirm. Backstep rewinds the conversation, adds a Hint that avoids reading the image again, and lets the Agent fix `make-badge.mjs`. The Attempt passes when `npm test` exits with code 0.
 
-While writing this example, a Step Code session read the malformed image itself and got stuck with a 400 `input_invalid` error. Backstep did not rescue that session.
+This also happened for real. While building this example, our own Step Code session opened the broken image and got stuck with the same error. Backstep was not installed in that session, so it did not rescue it.
+
+## Comparison with `--rule`
+
+| Example | Command | Recovered | Passed on Attempt |
+|---|---|---|---|
+| stuck-conversation | `/backstep npm test` | 3/3 | 1, 1, 1 |
+| stuck-conversation | `/backstep --rule npm test` | 0/3 | –, –, – |
+| lost-files | `/backstep npm test` | 3/3 | 1, 1, 1 |
+| lost-files | `/backstep --rule npm test` | 0/3 | –, –, – |
+
+In the broken-image example, both commands rewind to the same place in the conversation, but the Step 5 Hint tells the Agent not to open that image again. In the lost-files example, `--rule` rewinds to the failed build, when the files are already gone, while Step 5 chooses the earlier `npm run clean`.
+
+Each cell has only three runs. The examples were made for these failure patterns and were also used while tuning the Diagnosis prompt, so the results are optimistic. They do not show a success rate for real projects. See [the full comparison](docs/comparison.md) for every run, token counts, costs, and limitations.
 
 ## How it works
 
@@ -124,17 +133,6 @@ While writing this example, a Step Code session read the malformed image itself 
 - A Check passes only when it exits with code 0 and does not time out.
 
 If every Candidate quote is invalid, Backstep asks Step 5 once more. If the second reply is also invalid, it stops without rewinding.
-
-## Comparison with `--rule`
-
-| Example | Command | Recovered | Passed on Attempt |
-|---|---|---|---|
-| stuck-conversation | `/backstep npm test` | 3/3 | 1, 1, 1 |
-| stuck-conversation | `/backstep --rule npm test` | 0/3 | –, –, – |
-| lost-files | `/backstep npm test` | 3/3 | 1, 1, 1 |
-| lost-files | `/backstep --rule npm test` | 0/3 | –, –, – |
-
-Each cell has only three runs. The examples were made for these failure patterns and were also used while tuning the Diagnosis prompt, so the results are optimistic. They do not show a success rate for real projects. See [the full comparison](docs/comparison.md) for every run, token counts, costs, and limitations.
 
 ## Limits
 
