@@ -1,0 +1,9 @@
+{
+  "name": "badge",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node make-badge.mjs",
+    "test": "node --test"
+  }
+}

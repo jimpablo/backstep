@@ -1,0 +1,10 @@
+{
+  "name": "price-list",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "clean": "rm -rf dist .cache",
+    "build": "node build.mjs",
+    "test": "node --test"
+  }
+}
